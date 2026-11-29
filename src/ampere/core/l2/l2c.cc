@@ -670,7 +670,7 @@ void L2C::update_inclusion_bits(MemReq& req, uarch_common::Request::L1Contents& 
     if (num_va_bits)
         va_bits = req->virt_addr.extract_range(12 + num_va_bits - 1, 12);
 
-    if (l1_audit_interval) {
+    if (l1_audit_interval && !last_i_request.empty()) { // sized by the first audit, after the warm start
         auto set = banknum * banks[banknum].get_num_sets() + index;
         if (iside) {
             last_i_request[set] = get_cycle();
@@ -957,12 +957,82 @@ std::pair<PhysAddr, mesh::chi::FinalState> L2C::warmstart_access(ms::Access ms_a
                      0x0_va,
                      (ms_access.source() == ms::Access_Source_DATA) ? ProgramCounter{ms_access.pc()} : 0x0_pc);
 
+    // warm_l1_bits: a load or instruction fetch that misses its shadow L1 is an L1 miss request, which carries
+    // the contents of the L1 set(s) it maps to (LSU::send_l2_read_request, ICF::ifb_scheduler), so the L2
+    // clears and re-sets the L1-present bits of its set as in the timing model. Stores do not allocate in the
+    // L1D (lsu.write_allocate is off) and carry no contents. Accesses that hit the shadow L1 only update its
+    // recency; the L2 preload below still sees every access, as before. Accesses without a VA (the cache
+    // flush that ends a stream) are not L1 requests and leave the shadow L1s alone.
+    bool iside = ms_access.source() == ms::Access_Source_INSTRUCTION;
+    auto va = VirtAddr(ms_access.va());
+    std::vector<PhysAddr>* l1_fill_set = nullptr;
+    if (warm_l1_bits && ms_access.va() != 0) {
+        auto& l1_set = warm_l1_set(iside, addr, va);
+        auto it = std::find(l1_set.begin(), l1_set.end(), addr);
+        if (it != l1_set.end()) {
+            l1_set.erase(it);
+            l1_set.push_back(addr);
+            warm_l1_hits++;
+        } else if (ms::Access_Type_WRITE != ms_access.type()) {
+            warm_l1_misses++;
+            auto l1_contents = uarch_common::Request::L1Contents();
+            if (iside) {
+                for (auto a : l1_set)
+                    l1_contents.add(a);
+            } else {
+                for (unsigned alias = 0; alias < warm_l1d_aliases(); alias++) // L1DCache::aliased_set_addresses
+                    for (auto a : warm_l1d_alias_set(addr, alias))
+                        l1_contents.add(a);
+            }
+            auto l1_req = make<MemReq>(0,
+                                       addr,
+                                       iside ? MemOp::Requester::ICF : MemOp::Requester::LSU,
+                                       MemOp::Type::READ,
+                                       ms_access.size(),
+                                       false /* nontemporal */,
+                                       MemOp::PrefetchType::NONE,
+                                       MemOp::BarrierType::BAR_NONE,
+                                       MemOp::ATOMIC_NONE,
+                                       MemOp::SNOOP_NONE,
+                                       PageSize::Size::INVALID,
+                                       0 /* bytemask */,
+                                       va,
+                                       iside ? 0x0_pc : ProgramCounter{ms_access.pc()});
+            update_inclusion_bits(l1_req, l1_contents, iside);
+            l1_fill_set = &l1_set;
+        }
+    }
+
     if (check_warmstart_overruns && banks[bank].lookup(addr, false))
         AMPERE_MODULE_THROW("L2C preload hit previously preloaded address");
 
     // Preload L2 -- returns victim on miss, or null on hit
     auto victim = banks[bank].preload_in_l2(line, req);
     bool evicted = victim && victim->state != l2::LineState::I;
+
+    if (warm_l1_bits) {
+        // The L2 is inclusive: evicting a line invalidates it in the L1s
+        if (evicted)
+            warm_l1_drop(victim->addr);
+        // The L1 miss is filled: the L2 marks the line (with its VA bits for the L1D), the L1D drops any
+        // copy under another VA alias (enable_synonym_snoops), and the L1 silently evicts its LRU line.
+        if (l1_fill_set) {
+            set_inclusion_bit(addr, true, iside);
+            if (!iside) {
+                set_va_bits(addr, va);
+                for (unsigned alias = 0; alias < warm_l1d_aliases(); alias++) {
+                    auto& s = warm_l1d_alias_set(addr, alias);
+                    if (&s != l1_fill_set && std::erase(s, addr))
+                        warm_l1_synonyms++;
+                }
+            }
+            if (l1_fill_set->size() >= (iside ? warm_l1i_ways.val() : warm_l1d_ways.val()))
+                l1_fill_set->erase(l1_fill_set->begin());
+            l1_fill_set->push_back(addr);
+        }
+        if (warm_l1_report_interval && warmup_access_count % warm_l1_report_interval == 0)
+            warm_l1_report("after");
+    }
 
     // Preload prefetcher
     if (warmup_prefetcher) {
@@ -998,6 +1068,74 @@ std::pair<PhysAddr, mesh::chi::FinalState> L2C::warmstart_access(ms::Access ms_a
     }
 
     return {0x0_pa, mesh::chi::FinalState::I};
+}
+
+// Shadow L1 sets of the warm start. The L1I is indexed by PA; the L1D by VA, so a line can sit in one of
+// warm_l1d_aliases() sets that share the page-offset index bits.
+std::vector<PhysAddr>& L2C::warm_l1_set(bool iside, PhysAddr pa, VirtAddr va)
+{
+    if (warm_l1i.empty()) {
+        warm_l1i.resize(warm_l1i_sets.val());
+        warm_l1d.resize(warm_l1d_sets.val());
+    }
+    if (iside)
+        return warm_l1i[(pa >> PhysAddr::LINE_BITWIDTH) % warm_l1i_sets.val()];
+    return warm_l1d[(va >> VirtAddr::LINE_BITWIDTH) % warm_l1d_sets.val()];
+}
+
+unsigned L2C::warm_l1d_aliases() const
+{
+    unsigned page_sets = 1U << (12 - PhysAddr::LINE_BITWIDTH);
+    return warm_l1d_sets.val() > page_sets ? warm_l1d_sets.val() / page_sets : 1;
+}
+
+std::vector<PhysAddr>& L2C::warm_l1d_alias_set(PhysAddr pa, unsigned alias)
+{
+    unsigned page_sets = 1U << (12 - PhysAddr::LINE_BITWIDTH);
+    auto base = (pa >> PhysAddr::LINE_BITWIDTH) % std::min<unsigned>(page_sets, warm_l1d_sets.val());
+    return warm_l1d[base + alias * page_sets];
+}
+
+void L2C::warm_l1_drop(PhysAddr addr)
+{
+    if (warm_l1i.empty())
+        return;
+    bool dropped = std::erase(warm_l1i[(addr >> PhysAddr::LINE_BITWIDTH) % warm_l1i_sets.val()], addr);
+    for (unsigned alias = 0; alias < warm_l1d_aliases(); alias++)
+        dropped |= std::erase(warm_l1d_alias_set(addr, alias), addr) != 0;
+    warm_l1_back_invals += dropped;
+}
+
+void L2C::warm_l1_report(const char* when)
+{
+    uint64_t valid = 0, marked_i = 0, marked_d = 0, held_i = 0, held_d = 0;
+    for (uint64_t b = 0; b < num_banks; b++)
+        for (const auto& set : banks[b].get_sets())
+            for (const auto& w : set) {
+                if (w.line.state == l2::LineState::I)
+                    continue;
+                valid++;
+                marked_i += w.line.in_l1i;
+                marked_d += w.line.in_l1d;
+            }
+    for (const auto& s : warm_l1i)
+        held_i += s.size();
+    for (const auto& s : warm_l1d)
+        held_d += s.size();
+    fmt::print(std::cout,
+               "Warmstart: L1 bits {} {} accesses: L2 valid {}, marked in L1I {} (shadow L1I holds {}), marked in "
+               "L1D {} (shadow L1D holds {}); shadow hits {}, misses {}, synonyms {}, back-invalidations {}\n",
+               when,
+               warmup_access_count,
+               valid,
+               marked_i,
+               held_i,
+               marked_d,
+               held_d,
+               warm_l1_hits,
+               warm_l1_misses,
+               warm_l1_synonyms,
+               warm_l1_back_invals);
 }
 
 // read in memory stream file and warm up just the L2C
@@ -1054,6 +1192,8 @@ void L2C::warmstart_complete()
                warmup_hits,
                warmup_evicts,
                warmup_fill_again);
+    if (warm_l1_bits)
+        warm_l1_report("at end,");
 
     warmup_lines.clear();
 }

@@ -251,6 +251,48 @@ public:
     }
 };
 
+/** Memory-stream warm start that also warms the L1-present bits, with one-way shadow L1s, so every L1 miss
+ * evicts the line the shadow L1 held in that set.
+ */
+class WarmL1BitsL2CTest : public L2CTest
+{
+public:
+    WarmL1BitsL2CTest()
+        : L2CTest({{"l2c.num_banks", 1},
+                   {"~l2c\\.banks\\..*fb_credits_0\\.size", 8},
+                   {"l2c.cbusy.throttle_max", 8},
+                   {"l2c.banks.simple_bank_hash", true},
+                   {"l2c.sam.tgt_lut", "[0]"_json},
+                   {"l2c.warm_l1_bits", true},
+                   {"l2c.warm_l1i_ways", 1},
+                   {"l2c.warm_l1d_ways", 1}})
+    {
+    }
+
+    // One memory-stream record, with the VA equal to the PA
+    void warm(PhysAddr addr, ms::Access_Source source, ms::Access_Type type = ms::Access_Type_READ)
+    {
+        ms::Access access;
+        access.set_type(type);
+        access.set_source(source);
+        access.set_pa(addr.value());
+        access.set_va(addr.value());
+        access.set_size(8);
+        access.set_pc(0x400000);
+        l2c.warmstart_access(access, false);
+    }
+
+    // The next n lines after addr in the same L2 set, shadow L1D set and VA alias bits (VA[13:12])
+    std::vector<PhysAddr> same_sets(PhysAddr addr, unsigned n)
+    {
+        std::vector<PhysAddr> out;
+        for (auto a = addr + 0x4000; out.size() < n && a < addr + 0x40000000; a += 0x4000)
+            if (l2c.index(a) == l2c.index(addr))
+                out.push_back(a);
+        return out;
+    }
+};
+
 class OneBankFillAtFillL2CTest : public L2CTest
 {
 public:
@@ -2708,6 +2750,63 @@ TEST_F(ReallySlowWrites, WritesGetStarved)
         .Times(0);
 
     tick(64);
+}
+
+TEST_F(OneBankL2CTest, WarmStartLeavesL1BitsClearByDefault)
+{
+    ms::Access access;
+    access.set_type(ms::Access_Type_READ);
+    access.set_source(ms::Access_Source_DATA);
+    access.set_pa(0x10000);
+    access.set_va(0x10000);
+    access.set_size(8);
+    l2c.warmstart_access(access, false);
+
+    EXPECT_EQ(l2c.peek_state(0x10000_pa), l2::LineState::UC);
+    EXPECT_FALSE(l2c.is_l1d_set(0x10000_pa));
+}
+
+TEST_F(WarmL1BitsL2CTest, MarksLinesTheShadowL1sHold)
+{
+    warm(0x10000_pa, ms::Access_Source_DATA);
+    warm(0x20000_pa, ms::Access_Source_INSTRUCTION);
+    warm(0x30000_pa, ms::Access_Source_DATA, ms::Access_Type_WRITE);
+
+    EXPECT_TRUE(l2c.is_l1d_set(0x10000_pa));
+    EXPECT_FALSE(l2c.is_l1i_set(0x10000_pa));
+    EXPECT_TRUE(l2c.is_l1i_set(0x20000_pa));
+    EXPECT_FALSE(l2c.is_l1d_set(0x20000_pa));
+    // Stores do not allocate in the L1D
+    EXPECT_FALSE(l2c.is_l1d_set(0x30000_pa));
+}
+
+TEST_F(WarmL1BitsL2CTest, L1DMissClearsBitsOfLinesTheL1DEvicted)
+{
+    auto a = 0x10000_pa;
+    auto others = same_sets(a, 2);
+    ASSERT_EQ(others.size(), 2);
+    auto b = others[0], c = others[1];
+
+    warm(a, ms::Access_Source_DATA);
+    // The miss to b reports a, which keeps its bit; the one-way shadow L1D then evicts a without telling the L2
+    warm(b, ms::Access_Source_DATA);
+    EXPECT_TRUE(l2c.is_l1d_set(a));
+    EXPECT_TRUE(l2c.is_l1d_set(b));
+
+    // The miss to c reports only b, so the L2 clears a's stale bit
+    warm(c, ms::Access_Source_DATA);
+    EXPECT_FALSE(l2c.is_l1d_set(a));
+    EXPECT_TRUE(l2c.is_l1d_set(b));
+    EXPECT_TRUE(l2c.is_l1d_set(c));
+}
+
+TEST_F(WarmL1BitsL2CTest, ShadowL1HitKeepsBits)
+{
+    warm(0x10000_pa, ms::Access_Source_DATA);
+    warm(0x10000_pa, ms::Access_Source_DATA);
+    warm(0x10000_pa, ms::Access_Source_DATA, ms::Access_Type_WRITE);
+
+    EXPECT_TRUE(l2c.is_l1d_set(0x10000_pa));
 }
 
 } // namespace test_L2C

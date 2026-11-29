@@ -262,6 +262,16 @@ private:
         "l1_audit_interval",
         "Cycles between audits of the L1-present bits against the L1 contents, printed to stdout (0: off)",
         0};
+    Param<bool> warm_l1_bits{"warm_l1_bits",
+                             "Memory-stream warm start also sets and clears the L1-present bits as the core's L1 "
+                             "requests would, using shadow L1 caches fed by the stream (geometry: warm_l1[id]_*)",
+                             false};
+    Param<unsigned> warm_l1i_sets{"warm_l1i_sets", "Sets of the warm start's PA-indexed shadow L1I", 64};
+    Param<unsigned> warm_l1i_ways{"warm_l1i_ways", "Ways of the warm start's shadow L1I", 16};
+    Param<unsigned> warm_l1d_sets{"warm_l1d_sets", "Sets of the warm start's VA-indexed shadow L1D", 256};
+    Param<unsigned> warm_l1d_ways{"warm_l1d_ways", "Ways of the warm start's shadow L1D", 4};
+    Param<uint64_t> warm_l1_report_interval{
+        "warm_l1_report_interval", "Warm-start accesses between L1-present bit counts printed to stdout (0: off)", 0};
     Param<bool> enable_synonym_snoops{
         "enable_synonym_snoops", "Snoop DL1 when it requests a line it already has", true};
 
@@ -406,6 +416,16 @@ private:
     std::vector<Cycle> last_i_request;    // per L2 set: last I-side request with L1 contents
     std::vector<Cycle> last_d_request;    // per L2 set: last D-side request with L1 contents
     std::vector<Cycle> last_d_request_va; // per L2 set and VA bits value
+
+    // Shadow L1s of the memory-stream warm start (warm_l1_bits): per set, the line addresses, most recently
+    // used last. They only decide which lines an L1 would report with each miss; the real L1s stay cold.
+    std::vector<std::vector<PhysAddr>> warm_l1i, warm_l1d;
+    uint64_t warm_l1_hits{0}, warm_l1_misses{0}, warm_l1_synonyms{0}, warm_l1_back_invals{0};
+    std::vector<PhysAddr>& warm_l1_set(bool iside, PhysAddr pa, VirtAddr va);
+    std::vector<PhysAddr>& warm_l1d_alias_set(PhysAddr pa, unsigned alias);
+    unsigned warm_l1d_aliases() const;
+    void warm_l1_drop(PhysAddr addr);
+    void warm_l1_report(const char* when);
 
     void send_to_sys();
     void receive_from_sys();
