@@ -63,11 +63,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def read_job_list(study_directory: Path) -> list[str]:
     """Job files of the study, relative to the study directory."""
     with open(study_directory / "study.json") as study_file:
-        job_list = Path(json.load(study_file)["job_list"])
-    # The recorded path is absolute, so it is stale once the study directory moves.
-    if not job_list.is_file():
-        job_list = study_directory / job_list.name
-    return [line.strip() for line in job_list.read_text().splitlines() if line.strip()]
+        commands = json.load(study_file)["cmd_pool"]
+    # The command pool holds every job of the study. The job list that study.json names does not:
+    # after `panthera study --extend` or `--rerun` it holds only the jobs which that run added, and
+    # with `--dryrun` it is not written at all.
+    return [os.path.normpath(os.path.join(command["directory"], command["name"] + ".json")) for command in commands]
 
 
 def order_by_weight(jobs: list[str], traces: list[dict]) -> list[str]:
@@ -84,7 +84,8 @@ def order_by_weight(jobs: list[str], traces: list[dict]) -> list[str]:
 
     rank = {}
     for workload, workload_traces in by_workload.items():
-        workload_traces.sort(key=lambda trace: -trace.get("weight", 0.0))
+        # Some trace lists (Perf Check 500) store the weight as a string.
+        workload_traces.sort(key=lambda trace: -float(trace.get("weight", 0.0)))
         for position, trace in enumerate(workload_traces):
             rank[trace["name"]] = (position, workload)
 

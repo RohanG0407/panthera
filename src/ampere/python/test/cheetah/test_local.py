@@ -40,6 +40,15 @@ class TestOrderByWeight(unittest.TestCase):
             ["base/a_2.json", "base/a_1.json", "base/other.json", "base/zzz.json"],
         )
 
+    def test_weights_stored_as_strings(self):
+        traces = [
+            {"name": "a_1", "workload": "a", "weight": "0.5"},
+            {"name": "a_2", "workload": "a", "weight": "10.0"},
+            {"name": "a_3", "workload": "a", "weight": "9"},
+        ]
+        jobs = [f"base/{trace['name']}.json" for trace in traces]
+        self.assertEqual(local.order_by_weight(jobs, traces), ["base/a_2.json", "base/a_3.json", "base/a_1.json"])
+
 
 class TestParseCpuList(unittest.TestCase):
     def test_ranges_and_single_cpus(self):
@@ -55,17 +64,27 @@ class TestStudyDirectory(unittest.TestCase):
         self.study = Path(self.temporary_directory.name) / "study"
         (self.study / "base").mkdir(parents=True)
         self.jobs = ["base/done.json", "base/failed.json", "base/not-run.json"]
-        (self.study / "jobs.txt").write_text("\n".join(self.jobs) + "\n")
-        # As if the study was created somewhere else and then moved here.
-        (self.study / "study.json").write_text(json.dumps({"job_list": "/elsewhere/study/jobs.txt"}))
+        # As if `panthera study --extend --dryrun` added base/not-run: jobs.txt holds only the added
+        # job, and study.json names a job list that was never written.
+        (self.study / "jobs.txt").write_text("base/not-run.json\n")
+        study = {
+            "job_list": str(self.study / "jobs.2026_01_01_00_00_00.txt"),
+            "cmd_pool": [{"name": Path(job).stem, "directory": "base"} for job in self.jobs],
+        }
+        (self.study / "study.json").write_text(json.dumps(study))
         (self.study / "base" / "done.log").write_text(SUCCESSFUL_LOG)
         (self.study / "base" / "failed.log").write_text(FAILED_LOG)
 
     def tearDown(self):
         self.temporary_directory.cleanup()
 
-    def test_read_job_list_survives_a_moved_study(self):
+    def test_read_job_list_returns_every_job_of_an_extended_study(self):
         self.assertEqual(local.read_job_list(self.study), self.jobs)
+
+    def test_read_job_list_of_a_job_in_the_study_directory(self):
+        study = {"cmd_pool": [{"name": "top", "directory": "."}]}
+        (self.study / "study.json").write_text(json.dumps(study))
+        self.assertEqual(local.read_job_list(self.study), ["top.json"])
 
     def test_only_a_successful_log_counts_as_finished(self):
         self.assertEqual([local.is_finished(self.study, job) for job in self.jobs], [True, False, False])
