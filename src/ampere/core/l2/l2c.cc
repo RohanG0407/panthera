@@ -36,6 +36,7 @@ L2C::L2C(const sc_core::sc_module_name& name) : MeshModule(name)
         banks[b].l1d_lookup.bind(l1d_lookup);
         banks[b].perfect_l1i_bits = perfect_l1i_bits;
         banks[b].perfect_l1d_bits = perfect_l1d_bits;
+        banks[b].audit = l1_audit_interval != 0;
         event.fb_used.push_back(
             new Event(fmt::format("fb_used_{}", b), fmt::format("Utilization of fill buffer {}", b)));
         fb_used.push_back(0);
@@ -88,6 +89,9 @@ void L2C::start_of_simulation()
 
 bool L2C::run()
 {
+    if (l1_audit_interval && get_cycle() >= next_l1_audit)
+        audit_l1_bits();
+
     receive_from_core();
 
     send_to_sys();
@@ -587,6 +591,13 @@ void L2C::set_inclusion_bit(PhysAddr addr, bool value, bool iside)
     }
 
     fb.set_inclusion_bit(addr, value, iside);
+
+    if (l1_audit_interval && value) {
+        if (l2_hit)
+            (iside ? l2_hit->l1i_since : l2_hit->l1d_since) = get_cycle();
+        if (auto fb_hit = fb.lookup(addr))
+            (iside ? fb_hit->line.l1i_since : fb_hit->line.l1d_since) = get_cycle();
+    }
 }
 
 bool L2C::get_l1i(const l2::Line& line) const
@@ -659,6 +670,16 @@ void L2C::update_inclusion_bits(MemReq& req, uarch_common::Request::L1Contents& 
     if (num_va_bits)
         va_bits = req->virt_addr.extract_range(12 + num_va_bits - 1, 12);
 
+    if (l1_audit_interval) {
+        auto set = banknum * banks[banknum].get_num_sets() + index;
+        if (iside) {
+            last_i_request[set] = get_cycle();
+        } else {
+            last_d_request[set] = get_cycle();
+            last_d_request_va[(set << num_va_bits) + va_bits] = get_cycle();
+        }
+    }
+
     // Reset all the L1-present bits in the L2 set which is the target of the new request
     if (!l1_contents.no_clear_l1_bits) {
         banks[banknum].clear_l1_bits_in_set(index, va_bits, iside);
@@ -679,6 +700,114 @@ void L2C::update_inclusion_bits(MemReq& req, uarch_common::Request::L1Contents& 
             }
         }
     }
+}
+
+// Compare the L1-present bits of every valid L2 line with what the L1s actually hold, and print one line of
+// counts. A bit set for a line the L1 no longer holds is stale ("false positive"); its age is the time since
+// the bit was last set, by a fill or by an L1 report. A stale bit survives an L1 request to its L2 set only if
+// that request did not clear the set (no_clear_l1_bits) or, for the L1D, came with other VA bits.
+void L2C::audit_l1_bits()
+{
+    auto now = get_cycle();
+    auto sets_per_bank = banks[0].get_num_sets();
+    if (last_i_request.empty()) {
+        last_i_request.resize(num_banks * sets_per_bank, 0);
+        last_d_request.resize(num_banks * sets_per_bank, 0);
+        last_d_request_va.resize((num_banks * sets_per_bank) << num_va_bits, 0);
+    }
+    next_l1_audit = now + l1_audit_interval;
+
+    auto age_bucket = [now](int64_t since) {
+        auto age = now - since;
+        return age < 100'000 ? 0 : age < 1'000'000 ? 1 : age < 5'000'000 ? 2 : 3;
+    };
+    uint64_t valid{0}, ai{0}, ti{0}, fpi{0}, fni{0}, ad{0}, td{0}, fpd{0}, fnd{0};
+    uint64_t fpi_noclear{0}, fpd_noclear{0}, fpd_othva{0}, fpd_va_is_pa{0};
+    uint64_t sets_all_marked{0}, sets_all_true{0}, sets_full{0};
+    uint64_t fpi_age[4]{}, fpd_age[4]{};
+    uint64_t victims{0}, victims_marked{0}, victims_in_l1i{0}, victims_in_l1d{0};
+
+    for (uint64_t b = 0; b < num_banks; b++) {
+        auto& bank = banks[b];
+        const auto& sets = bank.get_sets();
+        for (uint64_t s = 0; s < sets.size(); s++) {
+            auto set = b * sets_per_bank + s;
+            unsigned n_valid{0}, n_marked{0}, n_true{0};
+            for (const auto& w : sets[s]) {
+                const auto& line = w.line;
+                if (line.state == l2::LineState::I)
+                    continue;
+                ++valid;
+                ++n_valid;
+                bool i_true = l1i_lookup->address_resident(line.addr);
+                bool d_true = l1d_lookup->address_resident(line.addr);
+                ai += line.in_l1i;
+                ti += i_true;
+                ad += line.in_l1d;
+                td += d_true;
+                n_marked += line.in_l1i || line.in_l1d;
+                n_true += i_true || d_true;
+                if (line.in_l1i && !i_true) {
+                    ++fpi;
+                    ++fpi_age[age_bucket(line.l1i_since)];
+                    fpi_noclear += last_i_request[set] > line.l1i_since;
+                }
+                fni += !line.in_l1i && i_true;
+                if (line.in_l1d && !d_true) {
+                    ++fpd;
+                    ++fpd_age[age_bucket(line.l1d_since)];
+                    if (last_d_request_va[(set << num_va_bits) + line.va_bits] > line.l1d_since)
+                        ++fpd_noclear;
+                    else if (last_d_request[set] > line.l1d_since)
+                        ++fpd_othva;
+                    fpd_va_is_pa += num_va_bits && line.va_bits == line.addr.extract_range(12 + num_va_bits - 1, 12);
+                }
+                fnd += !line.in_l1d && d_true;
+            }
+            sets_full += n_valid == sets[s].size();
+            sets_all_marked += n_valid == sets[s].size() && n_marked == n_valid;
+            sets_all_true += n_valid == sets[s].size() && n_true == n_valid;
+        }
+        victims += bank.audit_victims;
+        victims_marked += bank.audit_victims_marked;
+        victims_in_l1i += bank.audit_victims_in_l1i;
+        victims_in_l1d += bank.audit_victims_in_l1d;
+        bank.audit_victims = bank.audit_victims_marked = bank.audit_victims_in_l1i = bank.audit_victims_in_l1d = 0;
+    }
+
+    fmt::print(std::cout,
+               "L1AUDIT cycle={} valid={} ai={} ti={} fpi={} fni={} ad={} td={} fpd={} fnd={} fpi_noclear={} "
+               "fpd_noclear={} fpd_othva={} fpd_va_is_pa={} fpi_age={},{},{},{} fpd_age={},{},{},{} sets_full={} "
+               "sets_all_marked={} sets_all_true={} victims={} victims_marked={} victims_in_l1i={} victims_in_l1d={}\n",
+               now,
+               valid,
+               ai,
+               ti,
+               fpi,
+               fni,
+               ad,
+               td,
+               fpd,
+               fnd,
+               fpi_noclear,
+               fpd_noclear,
+               fpd_othva,
+               fpd_va_is_pa,
+               fpi_age[0],
+               fpi_age[1],
+               fpi_age[2],
+               fpi_age[3],
+               fpd_age[0],
+               fpd_age[1],
+               fpd_age[2],
+               fpd_age[3],
+               sets_full,
+               sets_all_marked,
+               sets_all_true,
+               victims,
+               victims_marked,
+               victims_in_l1i,
+               victims_in_l1d);
 }
 
 boost::optional<l2::Line&> L2C::lookup_l2(const l2::Op& op)

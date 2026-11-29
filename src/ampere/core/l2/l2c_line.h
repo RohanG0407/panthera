@@ -54,6 +54,10 @@ struct Line
     bool busy{false};
     uint64_t va_bits{0}; // actual number of bits is defined by num_va_bits parameter
 
+    // Only for the L1-present bit audit (l2c.l1_audit_interval), not in RTL: the cycle each bit was last set
+    int64_t l1i_since{0};
+    int64_t l1d_since{0};
+
     void set_prefetch(ampere::uarch_common::MemOp::PrefetchType type)
     {
         prefetch = true;

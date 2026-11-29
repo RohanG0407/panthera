@@ -325,6 +325,12 @@ Bank::FillTarget Bank::select_fill_target(Line& other, MemReq req)
             if (stash)
                 AMPERE_ASSERT(victim_line.cache_type == CacheType::L3,
                               "A cacheline of type L2 was occupying an L3 way.\n");
+            if (audit) {
+                ++audit_victims;
+                audit_victims_marked += in_l1d(victim_line) || in_l1i(victim_line);
+                audit_victims_in_l1i += l1i_lookup->address_resident(victim_line.addr);
+                audit_victims_in_l1d += l1d_lookup->address_resident(victim_line.addr);
+            }
             return {
                 false, victim_way, Victim{victim_way, victim_line, in_l1d(victim_line), in_l1i(victim_line)}, false};
         }

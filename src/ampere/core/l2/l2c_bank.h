@@ -106,6 +106,14 @@ public:
     FBCredits schedule(const Op& op, uint64_t cycle_mask);
 
     void clear_l1_bits_in_set(Index set, uint64_t va_bits, bool iside);
+
+    // L1-present bit audit (l2c.l1_audit_interval): the sets, and victim counts the L2C resets at each audit
+    const std::vector<Set>& get_sets() const { return sets; }
+    bool audit{false};
+    uint64_t audit_victims{0};
+    uint64_t audit_victims_marked{0}; // victims the policy saw as present in an L1
+    uint64_t audit_victims_in_l1i{0}; // victims actually present in the L1I
+    uint64_t audit_victims_in_l1d{0}; // victims actually present in the L1D
     CacheLookup<PhysAddr> l1i_lookup{"l1i_lookup"};
     CacheLookup<PhysAddr> l1d_lookup{"l1d_lookup"};
 

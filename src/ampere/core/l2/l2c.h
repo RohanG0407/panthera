@@ -258,6 +258,10 @@ private:
     Param<bool> perfect_l1d_bits{"perfect_l1d_bits", "L2 has perfect knowledge of lines in L1D", false};
     Param<bool> never_clear_l1i{"never_clear_l1i", "Never clear the I-cache inclusion bit", false};
     Param<bool> never_clear_l1d{"never_clear_l1d", "Never clear the D-cache inclusion bit", false};
+    Param<uint64_t> l1_audit_interval{
+        "l1_audit_interval",
+        "Cycles between audits of the L1-present bits against the L1 contents, printed to stdout (0: off)",
+        0};
     Param<bool> enable_synonym_snoops{
         "enable_synonym_snoops", "Snoop DL1 when it requests a line it already has", true};
 
@@ -395,6 +399,13 @@ private:
     void set_inclusion_bit(PhysAddr addr, bool value, bool iside);
     void update_inclusion_bits(MemReq& req, uarch_common::Request::L1Contents& l1_contents, bool iside);
     void check_inclusion_bit(PhysAddr addr, bool iside);
+
+    // L1-present bit audit (l1_audit_interval)
+    void audit_l1_bits();
+    Cycle next_l1_audit{0};
+    std::vector<Cycle> last_i_request;    // per L2 set: last I-side request with L1 contents
+    std::vector<Cycle> last_d_request;    // per L2 set: last D-side request with L1 contents
+    std::vector<Cycle> last_d_request_va; // per L2 set and VA bits value
 
     void send_to_sys();
     void receive_from_sys();
