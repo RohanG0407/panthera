@@ -84,7 +84,8 @@ def order_by_weight(jobs: list[str], traces: list[dict]) -> list[str]:
 
     rank = {}
     for workload, workload_traces in by_workload.items():
-        workload_traces.sort(key=lambda trace: -trace.get("weight", 0.0))
+        # Some trace lists (Perf Check 500) store the weight as a string.
+        workload_traces.sort(key=lambda trace: -float(trace.get("weight", 0.0)))
         for position, trace in enumerate(workload_traces):
             rank[trace["name"]] = (position, workload)
 

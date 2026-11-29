@@ -40,6 +40,15 @@ class TestOrderByWeight(unittest.TestCase):
             ["base/a_2.json", "base/a_1.json", "base/other.json", "base/zzz.json"],
         )
 
+    def test_weights_stored_as_strings(self):
+        traces = [
+            {"name": "a_1", "workload": "a", "weight": "0.5"},
+            {"name": "a_2", "workload": "a", "weight": "10.0"},
+            {"name": "a_3", "workload": "a", "weight": "9"},
+        ]
+        jobs = [f"base/{trace['name']}.json" for trace in traces]
+        self.assertEqual(local.order_by_weight(jobs, traces), ["base/a_2.json", "base/a_3.json", "base/a_1.json"])
+
 
 class TestParseCpuList(unittest.TestCase):
     def test_ranges_and_single_cpus(self):
