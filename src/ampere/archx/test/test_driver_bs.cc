@@ -2,6 +2,8 @@
 // Copyright (c) 2022 Ampere Computing. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 //
+#include <cstdio>
+
 #include <boost/filesystem/path.hpp>
 #include "ampere/archx/driver_bs.h"
 #include "ampere/archx/testing/mock_driver.h"
@@ -135,6 +137,54 @@ TEST_F(DriverBSTest, TestBranchTargetCalculation)
     auto instruction = driver.fetch(driver.next_pc());
     ASSERT_TRUE(instruction->is_taken_branch());
     ASSERT_EQ(ProgramCounter(0x4207cc), instruction->next_program_counter());
+}
+
+// A user direct branch followed by an IRQ to a vector near the top of the
+// address space (Linux 6.17's KPTI trampoline): the recorded target minus the
+// pc wraps to an offset a b or bl can encode, but the target is the vector, so
+// the driver must make up the branch's target as it does for an offset out of
+// range.
+TEST_F(DriverBSTest, TestExceptionAfterBranchToTopOfAddressSpace)
+{
+    const std::string name =
+        (bfs::path(::testing::TempDir()) / "TestExceptionAfterBranchToTopOfAddressSpace.bs.xz").string();
+    std::remove(name.c_str());
+    const uint64_t vector = 0xffffffffff3f3480;
+    {
+        bs::BranchStreamWriter writer(name);
+        is::Context context;
+        context.set_type(is::Context_Type_EL);
+        context.set_value(0);
+        ASSERT_TRUE(writer.write(context));
+
+        bs::Branch branch;
+        branch.set_type(bs::Branch_Type_UNCONDITIONAL_DIRECT);
+        branch.set_taken(true);
+        branch.set_pc(0x1d534);
+        branch.set_target(vector);
+        ASSERT_TRUE(writer.write(branch));
+
+        context.set_value(1);
+        ASSERT_TRUE(writer.write(context));
+
+        branch.set_pc(vector + 8);
+        branch.set_target(vector + 12);
+        ASSERT_TRUE(writer.write(branch));
+    }
+
+    DriverBS driver(name);
+    auto i = driver.fetch(driver.next_pc());
+    ASSERT_EQ(ProgramCounter(0x1d534), i->program_counter());
+    ASSERT_EQ(BranchType::UNCONDITIONAL_DIRECT, i->branch_type());
+    ASSERT_EQ(ProgramCounter(0x1d534 - 16), i->branch_target());
+    // After the EL change the driver goes straight to the next branch
+    ASSERT_EQ(ProgramCounter(vector + 8), i->next_program_counter());
+
+    i = driver.fetch(driver.next_pc());
+    ASSERT_EQ(ProgramCounter(vector + 8), i->program_counter());
+    ASSERT_EQ(ProgramCounter(vector + 12), i->branch_target());
+
+    std::remove(name.c_str());
 }
 
 TEST_F(DriverBSTest, TestCommit)
