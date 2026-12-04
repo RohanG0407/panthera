@@ -56,12 +56,17 @@ public:
     auto addr_of(T req) const { return PrefetcherData<T>::get_addr(req); }
     T make_prefetch_request(T req, addr_t addr, bool prefetch_into_requester = false);
 
-    inline static bool has_hint(addr_t addr, uint64_t hint)
+    // Whether the oracle keys the accesses it records by the number of their instruction. If so, a request
+    // that carries its instruction's number is found by that number alone, and any other by its address.
+    virtual bool instruction_hints() const { return false; }
+    std::optional<int64_t> instruction_access_hint(const archx::Instruction& instruction) const
     {
-        return hint && hint != std::numeric_limits<uint64_t>::max() && hint != static_cast<uint64_t>(addr);
+        if (instruction_hints())
+            return instruction.inum().id();
+        return {};
     }
-    virtual std::optional<int64_t> instruction_access_hint(const archx::Instruction& instruction) const { return {}; }
-    uint64_t request_access_hint(T req) const;
+    // The number of the instruction a request is for, if the request carries it
+    std::optional<uint64_t> request_access_hint(T req) const;
 
     bool should_train(T req) const;
     bool is_code_request(T req) const;
@@ -82,8 +87,11 @@ public:
         // accounts for out-of-order requests
         auto past_access = current_access > PAST_ACCESSES_LOCATE ? (current_access - PAST_ACCESSES_LOCATE) : 0;
 
-        auto hint = request_access_hint(req);
-        if (auto req_access = locate(tracking.accesses, past_access, current_access, addr, hint); req_access) {
+        std::optional<uint64_t> hint;
+        if (instruction_hints())
+            hint = request_access_hint(req);
+        auto location = locate(tracking.accesses, past_access, current_access, addr, hint);
+        if (auto req_access = location.access; req_access) {
             event.trigger(req, event.access_distance(*req_access - current_access));
             current_access = *req_access;
 
@@ -104,6 +112,8 @@ public:
                     event.prefetch_skipped(req);
                 }
             }
+        } else if (location.unrecorded) {
+            event.unrecorded(req);
         } else {
             event.context_unknown(req);
         }
@@ -161,13 +171,15 @@ public:
         return false;
     }
 
+    // request_id_is_instruction: whether the id of a request is the number of its instruction
     template<typename P>
-    inline static bool try_owned_setup(PT* prefetcher, P driver_func)
+    inline static bool try_owned_setup(PT* prefetcher, P driver_func, bool request_id_is_instruction)
     {
         if (prefetcher) {
             if (auto oracle = dynamic_cast<OraclePrefetcher<T, PT>*>(prefetcher); oracle) {
                 oracle->owned_driver = driver_func();
                 oracle->connect(*oracle->owned_driver);
+                oracle->request_id_is_instruction = request_id_is_instruction;
                 return true;
             }
         }
@@ -192,6 +204,7 @@ protected:
         Event prefetch_attempt{"prefetch_attempt", "Attempt prefetching"};
         Event prefetch_skipped{"prefetch_skipped", "Skipped prefetching likely because of distance"};
         Event context_unknown{"context_unknown", "Unable to locate context for prefetching"};
+        Event unrecorded{"unrecorded", "Request for an access the oracle does not record, such as a store's"};
 
         EventData<int64_t> access_distance{"access_distance", "Distance in previous accesses"};
         EventData<int64_t> prefetch_distance{"prefetch_distance", "Distance access vs. prefetch"};
@@ -202,6 +215,9 @@ protected:
 
     using InFlight = std::unordered_map<addr_t, uint64_t>;
     InFlight in_flight;
+
+    // The core's LSU gives a request the number of its instruction as its id; Tigris counts its requests
+    bool request_id_is_instruction = true;
 
     struct Accesses
     {
@@ -260,6 +276,7 @@ protected:
         }
 
         uint64_t last_access() const { return access_offset + accesses.size() - 1; }
+        uint64_t first_hint() const { return access_hint.empty() ? 0 : access_hint.begin()->first; }
         uint64_t last_hint() const { return access_hint.empty() ? 0 : access_hint.rbegin()->first; }
 
         bool more_to_prefetch() const { return !accesses.empty() && prefetched < accesses.size(); }
@@ -279,14 +296,16 @@ protected:
             return access - access_offset;
         }
 
-        std::optional<uint64_t> locate(uint64_t from_access, uint64_t to_access, addr_t addr, uint64_t hint) const
+        // FIXME: check for mismatch of addr/hint/access?
+        std::optional<uint64_t> locate_hint(uint64_t hint) const
         {
-            // FIXME: check for mismatch of addr/hint/access?
-            if (has_hint(addr, hint)) {
-                if (auto hint_it = access_hint.find(hint); hint_it != access_hint.end())
-                    return hint_it->second + access_offset;
-            }
+            if (auto hint_it = access_hint.find(hint); hint_it != access_hint.end())
+                return hint_it->second + access_offset;
+            return {};
+        }
 
+        std::optional<uint64_t> locate(uint64_t from_access, uint64_t to_access, addr_t addr) const
+        {
             if (addr == addr_t{})
                 return {};
 
@@ -496,19 +515,43 @@ protected:
 
 #pragma GCC diagnostic pop
 
-    auto locate(AccessList& accesses, uint64_t from_access, uint64_t to_access, addr_t addr, uint64_t hint)
+    struct Location
+    {
+        std::optional<uint64_t> access;
+        // The oracle read past the request's instruction and recorded no access for it
+        bool unrecorded = false;
+    };
+
+    // hint: the number of the request's instruction, if the request carries it and the oracle keys its
+    // accesses by instruction number
+    Location locate(
+        AccessList& accesses, uint64_t from_access, uint64_t to_access, addr_t addr, std::optional<uint64_t> hint)
     {
         try {
-            if (has_hint(addr, hint)) {
-                while (accesses.empty() || accesses.back().last_hint() < hint) {
+            if (hint) {
+                while (accesses.empty() || accesses.back().last_hint() < *hint) {
                     auto added = populate();
                     if (!added && (accesses.empty() || accesses.back().accesses.empty()))
                         break;
                     if (!accesses.empty())
                         cleanup(accesses, accesses.back().last_access());
                 }
+
+                for (const auto& block : accesses)
+                    if (auto access = block.locate_hint(*hint); access)
+                        return {access};
+
+                // The driver is now past the hinted instruction, so no later block
+                // can hold its access: it was not recorded (see populate()) or its
+                // block is gone. Searching on by address would only read the
+                // driver further ahead. cleanup() would then drop the blocks the
+                // core is still in, and the driver cannot go back for them.
+                bool unrecorded =
+                    !accesses.empty() && accesses.front().first_hint() <= *hint && *hint <= accesses.back().last_hint();
+                return {{}, unrecorded};
             }
-            return do_or_populate<ULLONG_MAX>(&Accesses::locate, accesses, from_access, to_access, addr, hint);
+
+            return {do_or_populate<ULLONG_MAX>(&Accesses::locate, accesses, from_access, to_access, addr)};
         } catch (const std::out_of_range&) {
             auto access = accesses.front().access_offset;
             for (const auto& block : accesses) {
@@ -532,7 +575,7 @@ protected:
             throw std::runtime_error(
                 fmt::format("Dead on locating address {:#018x} (hint {}), from {} to {}, populated until {}",
                             addr.value(),
-                            hint,
+                            hint.value_or(0),
                             from_access,
                             to_access,
                             accesses.empty() ? 0 : accesses.back().access_offset));
@@ -571,7 +614,7 @@ template<>
 Fetch OraclePrefetcher<Fetch>::make_prefetch_request(Fetch req, ProgramCounter addr, bool prefetch_into_requester);
 
 template<>
-uint64_t OraclePrefetcher<Fetch>::request_access_hint(Fetch req) const;
+std::optional<uint64_t> OraclePrefetcher<Fetch>::request_access_hint(Fetch req) const;
 
 template<>
 bool OraclePrefetcher<Fetch>::should_train(Fetch req) const;
@@ -583,7 +626,7 @@ template<>
 MemReq OraclePrefetcher<MemReq>::make_prefetch_request(MemReq req, PhysAddr addr, bool prefetch_into_requester);
 
 template<>
-uint64_t OraclePrefetcher<MemReq>::request_access_hint(MemReq req) const;
+std::optional<uint64_t> OraclePrefetcher<MemReq>::request_access_hint(MemReq req) const;
 
 template<>
 bool OraclePrefetcher<MemReq>::should_train(MemReq req) const;
@@ -605,12 +648,7 @@ class L2P_Oracle : public OraclePrefetcher<MemReq>, public implementation<L2P_Or
 public:
     explicit L2P_Oracle(sc_core::sc_module_name name);
 
-    std::optional<int64_t> instruction_access_hint(const archx::Instruction& instruction) const override
-    {
-        if (use_instruction_id_as_hint)
-            return instruction.inum().id();
-        return {};
-    }
+    bool instruction_hints() const override { return use_instruction_id_as_hint; }
 };
 
 } // namespace ampere::core
