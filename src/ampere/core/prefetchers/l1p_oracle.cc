@@ -16,9 +16,12 @@ BackendMemReq OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>:
 }
 
 template<>
-uint64_t OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>::request_access_hint(BackendMemReq req) const
+std::optional<uint64_t> OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>::request_access_hint(
+    BackendMemReq req) const
 {
-    return req.uop ? req.uop->ainst()->inum().id() : 0;
+    if (req.uop && req.uop->ainst()->inum().id() > 0)
+        return req.uop->ainst()->inum().id();
+    return {};
 }
 
 template<>
