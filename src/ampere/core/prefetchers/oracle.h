@@ -279,14 +279,16 @@ protected:
             return access - access_offset;
         }
 
-        std::optional<uint64_t> locate(uint64_t from_access, uint64_t to_access, addr_t addr, uint64_t hint) const
+        // FIXME: check for mismatch of addr/hint/access?
+        std::optional<uint64_t> locate_hint(uint64_t hint) const
         {
-            // FIXME: check for mismatch of addr/hint/access?
-            if (has_hint(addr, hint)) {
-                if (auto hint_it = access_hint.find(hint); hint_it != access_hint.end())
-                    return hint_it->second + access_offset;
-            }
+            if (auto hint_it = access_hint.find(hint); hint_it != access_hint.end())
+                return hint_it->second + access_offset;
+            return {};
+        }
 
+        std::optional<uint64_t> locate(uint64_t from_access, uint64_t to_access, addr_t addr) const
+        {
             if (addr == addr_t{})
                 return {};
 
@@ -496,19 +498,32 @@ protected:
 
 #pragma GCC diagnostic pop
 
-    auto locate(AccessList& accesses, uint64_t from_access, uint64_t to_access, addr_t addr, uint64_t hint)
+    std::optional<uint64_t> locate(
+        AccessList& accesses, uint64_t from_access, uint64_t to_access, addr_t addr, uint64_t hint)
     {
-        try {
-            if (has_hint(addr, hint)) {
-                while (accesses.empty() || accesses.back().last_hint() < hint) {
-                    auto added = populate();
-                    if (!added && (accesses.empty() || accesses.back().accesses.empty()))
-                        break;
-                    if (!accesses.empty())
-                        cleanup(accesses, accesses.back().last_access());
-                }
+        if (has_hint(addr, hint)) {
+            while (accesses.empty() || accesses.back().last_hint() < hint) {
+                auto added = populate();
+                if (!added && (accesses.empty() || accesses.back().accesses.empty()))
+                    break;
+                if (!accesses.empty())
+                    cleanup(accesses, accesses.back().last_access());
             }
-            return do_or_populate<ULLONG_MAX>(&Accesses::locate, accesses, from_access, to_access, addr, hint);
+
+            for (const auto& block : accesses)
+                if (auto access = block.locate_hint(hint); access)
+                    return access;
+
+            // The driver is now past the hinted instruction, so no later block
+            // can hold its access: it was not recorded (see populate()) or its
+            // block is gone. Searching on by address would only read the
+            // driver further ahead. cleanup() would then drop the blocks the
+            // core is still in, and the driver cannot go back for them.
+            return {};
+        }
+
+        try {
+            return do_or_populate<ULLONG_MAX>(&Accesses::locate, accesses, from_access, to_access, addr);
         } catch (const std::out_of_range&) {
             auto access = accesses.front().access_offset;
             for (const auto& block : accesses) {

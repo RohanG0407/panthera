@@ -59,10 +59,14 @@ bool OraclePrefetcher<MemReq>::is_code_request(MemReq req) const
 template<>
 bool OraclePrefetcher<MemReq>::should_train(MemReq req) const
 {
+    // An LSU request carries its instruction's number, which is negative on
+    // the wrong path. The oracle's driver follows the correct path only, so a
+    // wrong-path access is not one it can place.
     return !req->from_prefetch
            && ((include_code && req->origin == uarch_common::MemOp::ICF)
                || (include_data
-                   && (req->origin == uarch_common::MemOp::LSU || req->origin == uarch_common::MemOp::LSU_PREFETCH)));
+                   && (req->origin == uarch_common::MemOp::LSU || req->origin == uarch_common::MemOp::LSU_PREFETCH)
+                   && req->id >= 0));
 }
 
 CP_Oracle::CP_Oracle(sc_core::sc_module_name name) : OraclePrefetcher<Fetch>(name) {}

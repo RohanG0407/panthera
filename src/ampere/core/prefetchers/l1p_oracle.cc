@@ -24,7 +24,9 @@ uint64_t OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>::requ
 template<>
 bool OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>::should_train(BackendMemReq req) const
 {
-    return true;
+    // The oracle's driver follows the correct path only, so a wrong-path
+    // access is not one it can place
+    return !req.uop || !req.uop->wrong_path();
 }
 
 template<>
