@@ -194,15 +194,26 @@ InstructionIS DriverBS::read_branch_stream(InstructionIS& prev)
         // a direct branch)
         uint32_t opcode = 0;
         int64_t target_offset = 4;
-        if (branch.taken())
+        // A direct branch never leaves its half of the address space, so a
+        // recorded target in the other half means the trace saw an exception
+        // immediately following the execution of this branch. The offset alone
+        // does not show it when the vector is near the top of the address
+        // space and the branch near the bottom: Linux 6.17 maps the KPTI
+        // trampoline vectors 12 MB below 2^64, and a user branch at 0x1d534
+        // followed by an IRQ to 0xffffffffff3f3480 wraps to an offset of
+        // -12.7 MB, which a b or bl can encode.
+        bool exception_follows = false;
+        if (branch.taken()) {
             target_offset = branch.target() - branch.pc();
+            exception_follows = ((branch.target() ^ branch.pc()) >> 63) != 0;
+        }
         switch (protobuf_to_branchtype(branch.type())) {
         case BranchType::CONDITIONAL_DIRECT: // b.lt #imm19
             // If the target offset lies outside the possible range for
             // this encoding, it probably means the trace saw an exception
             // immediately following the execution of this branch. In this
             // case, just make up a target.
-            if (target_offset <= -(1L << 20) || target_offset >= (1L << 20))
+            if (exception_follows || target_offset <= -(1L << 20) || target_offset >= (1L << 20))
                 target_offset = -16;
 
             opcode = 0x5400000b | (((target_offset >> 2) & 0x7ffff) << 5);
@@ -216,7 +227,7 @@ InstructionIS DriverBS::read_branch_stream(InstructionIS& prev)
             // this encoding, it probably means the trace saw an exception
             // immediately following the execution of this branch. In this
             // case, just make up a target.
-            if (target_offset <= -(1L << 27) || target_offset >= (1L << 27))
+            if (exception_follows || target_offset <= -(1L << 27) || target_offset >= (1L << 27))
                 target_offset = -16;
 
             opcode |= 0x14000000 | ((target_offset >> 2) & 0x3ffffff);
