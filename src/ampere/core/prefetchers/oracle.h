@@ -16,13 +16,16 @@
 #include <climits>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <optional>
+#include <utility>
 #include <algorithm>
 
 namespace ampere::core {
@@ -51,6 +54,9 @@ protected:
     static constexpr uint64_t MAX_NEXTADDR_LOOK_AHEAD = ACCESSES_PER_BLOCK * NEXTADDR_LOOK_AHEAD_RATIO;
 
 public:
+    // Says whether a physical line is in the cache that the oracle prefetches into
+    using Residency = std::function<bool(PhysAddr)>;
+
     explicit OraclePrefetcher(sc_core::sc_module_name name) : PT(name) {}
 
     auto addr_of(T req) const { return PrefetcherData<T>::get_addr(req); }
@@ -127,12 +133,14 @@ public:
     {
         auto addr = addr_of(req).line_address();
         in_flight.erase(addr);
-        cached.emplace(addr);
+        if (!resident)
+            cached.emplace(addr);
     }
     void fill_impl(T req, bool fb_pref, bool was_alloc_by_pf) override
     {
         auto addr = addr_of(req).line_address();
-        cached.emplace(addr);
+        if (!resident)
+            cached.emplace(addr);
 
         auto was_in_flight = in_flight.find(addr);
         if (was_in_flight == in_flight.end())
@@ -159,12 +167,20 @@ public:
 
     void connect(Driver& driver) { this->driver.bind(driver); }
     void connect(DriverPort& driver) { this->driver.bind(driver); }
+    // Have the oracle ask the cache it prefetches into whether a line is there, instead of keeping its own
+    // record of the lines filled and evicted. Use it for a cache that does not tell its prefetcher when it
+    // evicts a line, such as the L1D: that record would never lose a line, and the oracle would never
+    // prefetch a line again once it had been filled.
+    void connect_residency(Residency residency) { resident = std::move(residency); }
 
-    inline static bool try_setup(PT* prefetcher, DriverPort& port)
+    // residency, if given: see connect_residency()
+    inline static bool try_setup(PT* prefetcher, DriverPort& port, Residency residency = {})
     {
         if (prefetcher) {
             if (auto oracle = dynamic_cast<OraclePrefetcher<T, PT>*>(prefetcher); oracle) {
                 oracle->connect(port);
+                if (residency)
+                    oracle->connect_residency(std::move(residency));
                 return true;
             }
         }
@@ -216,28 +232,54 @@ protected:
     using InFlight = std::unordered_map<addr_t, uint64_t>;
     InFlight in_flight;
 
+    // See connect_residency(). If set, the oracle leaves cached empty.
+    Residency resident;
+
     // The core's LSU gives a request the number of its instruction as its id; Tigris counts its requests
     bool request_id_is_instruction = true;
 
+    // Whether an access's line is in the cache or on its way there, so that prefetching it would do nothing.
+    // phys is the access's physical line, or 0 if it is not known.
+    bool present(addr_t addr, PhysAddr phys) const
+    {
+        if (in_flight.count(addr))
+            return true;
+        if (resident)
+            return phys != PhysAddr{} && resident(phys);
+        return cached.count(addr) > 0;
+    }
+
     struct Accesses
     {
+        struct Access
+        {
+            addr_t addr;
+            // The physical line, which is what a physically tagged cache holds, or 0 if it is not known
+            PhysAddr phys;
+            bool prefetched;
+        };
+
         uint64_t access_offset = 0;
         uint64_t prefetched = 0;
 
-        std::vector<std::pair<addr_t, bool>> accesses;
+        std::vector<Access> accesses;
         std::map<uint64_t, uint64_t> access_hint;
         mutable std::unordered_map<addr_t, std::deque<uint64_t>> address_accesses;
 
         explicit Accesses(uint64_t offset) : access_offset(offset) { accesses.reserve(ACCESSES_PER_BLOCK); }
 
-        unsigned add(addr_t addr, std::optional<uint64_t> hint, const Cached& cache, const InFlight& in_flight)
+        // phys: the access's physical address, or 0 if it is not known
+        unsigned add(addr_t addr, PhysAddr phys, std::optional<uint64_t> hint, const OraclePrefetcher& oracle)
         {
             auto line_addr = addr.line_address();
-            bool already_present = cache.count(addr) || in_flight.count(addr);
+            // A cache the oracle can ask is asked only when the access comes up for prefetching
+            // (try_prefetching()). The oracle reads accesses from the driver up to thousands of accesses
+            // ahead of the core, and a line in the cache now can be evicted before the core gets there.
+            bool already_present = !oracle.resident && oracle.present(addr, phys);
             auto [addresses, added] = address_accesses.try_emplace(line_addr);
             addresses->second.emplace_back(accesses.size());
             access_hint.try_emplace(hint.value_or(accesses.size()), accesses.size());
-            accesses.emplace_back(line_addr, already_present);
+            accesses.push_back({line_addr, phys.line_address(), already_present});
             if (already_present)
                 ++prefetched;
             return (!added || already_present) ? 0 : 1;
@@ -246,30 +288,36 @@ protected:
         unsigned add(const archx::Instruction& instruction,
                      unsigned index,
                      std::optional<uint64_t> hint,
-                     const Cached& cache,
-                     const InFlight& in_flight)
+                     const OraclePrefetcher& oracle)
         {
+            auto phys = instruction.physical_address(index);
             addr_t addr;
             if constexpr (is_virtual) {
                 addr = instruction.virtual_address(index);
             } else {
-                addr = instruction.physical_address(index);
+                addr = phys;
             }
             auto size = tigris::memory_op_size(instruction, index);
 
             unsigned added = 0;
-            added += add(addr, hint, cache, in_flight);
+            added += add(addr, phys, hint, oracle);
 
             auto end = addr + size - 1;
             if (!addr.same_cache_line(end)) {
+                PhysAddr phys_end;
                 if constexpr (!is_virtual) {
                     if (!addr.same_page_4k(end)) {
                         auto tr = tigris::translate(instruction, instruction.virtual_address(index) + size - 1);
                         end = tr.result_address();
                     }
+                    phys_end = end;
+                } else if (phys.same_page_4k(phys + size - 1)) {
+                    phys_end = phys + size - 1;
                 }
+                // Otherwise the end is on the next page, whose physical address takes a page table walk
+                // to find. It is left unknown, so the oracle never takes the line to be in the cache.
 
-                added += add(end, hint, cache, in_flight);
+                added += add(end, phys_end, hint, oracle);
             }
 
             return added;
@@ -332,13 +380,13 @@ protected:
             return access > (last_access() + 1 + (ACCESSES_PER_BLOCK * STALE_BLOCK_RATIO));
         }
 
-        std::optional<addr_t> try_prefetching(size_t access, const Cached& cache, const InFlight& in_flight)
+        std::optional<addr_t> try_prefetching(size_t access, const OraclePrefetcher& oracle)
         {
-            if (auto& [addr, addr_prefetched] = accesses[access]; !addr_prefetched) {
+            if (auto& entry = accesses[access]; !entry.prefetched) {
                 ++prefetched;
-                addr_prefetched = true;
-                if (!cache.count(addr) && !in_flight.count(addr))
-                    return addr;
+                entry.prefetched = true;
+                if (!oracle.present(entry.addr, entry.phys))
+                    return entry.addr;
             }
 
             return {};
@@ -347,8 +395,7 @@ protected:
         std::optional<std::pair<uint64_t, addr_t>> next_address(uint64_t from_access,
                                                                 uint64_t to_access,
                                                                 uint64_t max_access,
-                                                                const Cached& cache,
-                                                                const InFlight& in_flight)
+                                                                const OraclePrefetcher& oracle)
         {
             if (more_to_prefetch()) {
                 auto local_from_access = localize_access(from_access);
@@ -357,12 +404,12 @@ protected:
 
                 // Try filling in from "to_access" to "from_access"
                 for (int64_t i = local_to_access; i >= static_cast<int64_t>(local_from_access); --i)
-                    if (auto addr = try_prefetching(static_cast<uint64_t>(i), cache, in_flight); addr)
+                    if (auto addr = try_prefetching(static_cast<uint64_t>(i), oracle); addr)
                         return std::make_pair(i + access_offset, *addr);
 
                 // If nothing, proceed with other future requests
                 for (auto i = local_to_access + 1; i < accesses.size() && i <= local_max_access; ++i)
-                    if (auto addr = try_prefetching(i, cache, in_flight); addr)
+                    if (auto addr = try_prefetching(i, oracle); addr)
                         return std::make_pair(i + access_offset, *addr);
             }
 
@@ -434,30 +481,32 @@ protected:
             auto hint = instruction_access_hint(*instruction);
             auto control = instruction->control();
             if (!control) {
+                auto pc_pa = instruction->program_counter_pa();
                 if constexpr (is_code) {
-                    unique_added += code_block->add(instruction->program_counter(), hint, cached, in_flight);
+                    unique_added += code_block->add(instruction->program_counter(), pc_pa, hint, *this);
                 } else {
                     if (include_code) {
                         if constexpr (is_virtual) {
-                            unique_added += code_block->add(
-                                addr_t(instruction->program_counter().value()), hint, cached, in_flight);
+                            unique_added +=
+                                code_block->add(addr_t(instruction->program_counter().value()), pc_pa, hint, *this);
                         } else {
-                            unique_added += code_block->add(instruction->program_counter_pa(), hint, cached, in_flight);
+                            unique_added += code_block->add(pc_pa, pc_pa, hint, *this);
                         }
                     }
 
                     if (include_data && (instruction->is_load() || (instruction->is_store() && include_stores))) {
                         for (unsigned i = 0, l = instruction->num_addresses(); i < l; ++i) {
                             if (should_record_access(*instruction, i)) {
+                                auto phys = instruction->physical_address(i);
                                 addr_t access_addr;
                                 if constexpr (is_virtual) {
                                     access_addr = instruction->virtual_address(i);
                                 } else {
-                                    access_addr = instruction->physical_address(i);
+                                    access_addr = phys;
                                 }
                                 unique_added += include_cacheline_splits
-                                                    ? data_block->add(*instruction, i, hint, cached, in_flight)
-                                                    : data_block->add(access_addr, hint, cached, in_flight);
+                                                    ? data_block->add(*instruction, i, hint, *this)
+                                                    : data_block->add(access_addr, phys, hint, *this);
                             }
                         }
                     }
@@ -555,12 +604,12 @@ protected:
         } catch (const std::out_of_range&) {
             auto access = accesses.front().access_offset;
             for (const auto& block : accesses) {
-                for (const auto& [access_addr, prefetched] : block.accesses) {
-                    if (addr == access_addr) {
+                for (const auto& entry : block.accesses) {
+                    if (addr == entry.addr) {
                         std::cerr << fmt::format("Info: Found at access {} (block offset {}), prefetched: {}",
                                                  access,
                                                  block.access_offset,
-                                                 prefetched);
+                                                 entry.prefetched);
 
                         if (auto addr_it = block.address_accesses.find(addr); addr_it != block.address_accesses.end()) {
                             std::cerr << ", in addr map with " << (addr_it->second.front() + block.access_offset);
@@ -586,7 +635,7 @@ protected:
     {
         try {
             return do_or_populate<MAX_NEXTADDR_LOOK_AHEAD>(
-                &Accesses::next_address, accesses, from_access, to_access, max_access, cached, in_flight);
+                &Accesses::next_address, accesses, from_access, to_access, max_access, std::as_const(*this));
         } catch (const std::out_of_range&) {
             throw std::runtime_error(fmt::format("Dead on next address, from {} to {}, populated until {}",
                                                  from_access,

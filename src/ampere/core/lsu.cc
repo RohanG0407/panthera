@@ -122,7 +122,9 @@ LSU::LSU(const sc_core::sc_module_name& name) : Module(name), loads_per_pipe(loa
     raw_scrub_lower_address_bit = compute_num_address_bits(raw_scrub_granularity);
 
     dl1tlb.driver.bind(driver_port);
-    OracleBackendPrefetcher<BackendMemReq>::try_setup(prefetcher.get(), oracle_driver_port);
+    // The L1D does not tell its prefetcher when it evicts a line, so an oracle asks it which lines it holds
+    OracleBackendPrefetcher<BackendMemReq>::try_setup(
+        prefetcher.get(), oracle_driver_port, [this](PhysAddr line) { return l1d_cache.address_resident(line); });
 
     if (pwc) {
         connect_from(pwc->store_request, pwc_request).name("store_requests");

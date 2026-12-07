@@ -5,6 +5,8 @@
 
 #include <gmock/gmock.h>
 
+#include <set>
+
 #include "ampere/archx/addr.h"
 #include "ampere/archx/furiosa.h"
 #include "ampere/archx/instruction_simple.h"
@@ -340,6 +342,58 @@ TEST_F(L1OraclePrefetcherTest, WrongPathRequestIsIgnored)
     EXPECT_EQ(fetched, 0);
 
     prefetcher.issue(0, make_load(1, line_addr(1)));
+}
+
+// An L1D oracle that asks the L1D which lines it holds. The stream's physical
+// addresses are its virtual ones.
+struct L1OraclePrefetcherResidencyTest : L1OraclePrefetcherTest
+{
+    std::set<uint64_t> resident_lines;
+
+    L1OraclePrefetcherResidencyTest()
+    {
+        prefetcher.connect_residency([this](archx::PhysAddr line) { return resident_lines.count(line.value()) > 0; });
+    }
+
+    inline static archx::PhysAddr phys_line_addr(uint64_t index) { return archx::PhysAddr(line_addr(index).value()); }
+};
+
+TEST_F(L1OraclePrefetcherResidencyTest, EvictedLineIsPrefetchedAgain)
+{
+    // Access 32, on line 34. The L1D filled line 34 and has since evicted it,
+    // which it does not tell the oracle.
+    EXPECT_CALL(prefetch_requests, put(BackendMemReqAddr(line_addr(34)))).Times(1);
+
+    prefetcher.fill(0, core::BackendMemReq(line_addr(34), phys_line_addr(34)), false, false);
+    prefetcher.issue(0, make_load(1, line_addr(1)));
+}
+
+TEST_F(L1OraclePrefetcherResidencyTest, ResidentLineIsSkipped)
+{
+    // Access 32, on line 34, is in the L1D, so the oracle takes access 31, on line 33
+    EXPECT_CALL(prefetch_requests, put(BackendMemReqAddr(line_addr(33)))).Times(1);
+
+    resident_lines.insert(phys_line_addr(34).value());
+    prefetcher.issue(0, make_load(1, line_addr(1)));
+}
+
+TEST_F(L1OraclePrefetcherResidencyTest, LineEvictedAfterItIsReadIsPrefetched)
+{
+    // Instruction 1 reads the stream well past access 47, on line 49, while
+    // line 49 is in the L1D. Line 49 is then evicted, before instruction 17,
+    // whose access is 15, takes access 47.
+    {
+        testing::InSequence seq;
+        EXPECT_CALL(prefetch_requests, put(BackendMemReqAddr(line_addr(34))));
+        EXPECT_CALL(prefetch_requests, put(BackendMemReqAddr(line_addr(49))));
+    }
+
+    resident_lines.insert(phys_line_addr(49).value());
+    prefetcher.issue(0, make_load(1, line_addr(1)));
+    EXPECT_GT(fetched, 49);
+
+    resident_lines.clear();
+    prefetcher.issue(0, make_load(17, line_addr(17)));
 }
 
 /*
