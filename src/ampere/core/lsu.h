@@ -143,6 +143,7 @@ class LSU : public Module, public CacheLookupInterface<PhysAddr>
 public:
     Param<size_t> load_pipes{"load_pipes", "max load uops issued per cycle", 2};
     Param<size_t> store_pipes{"store_pipes", "max store uops issued per cycle", 4};
+    Param<uint64_t> phyaddroffset{"phyaddroffset", "Offset physical address after translation", 0};
     Param<size_t> num_execution_units{
         "num_execution_units", "Number of pipes LSU could possibly receive loads or stores on", 18};
     Param<bool> store_pipes_have_tag_ports{"store_pipes_have_tag_ports", "Store pipes can check DL1 hit/miss", false};

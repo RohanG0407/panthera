@@ -40,6 +40,11 @@ private:
     Param<bool> unified_warmstart{"unified_warmstart", "SOC memory stream is used to warm up L2 and SLC", true};
     Param<std::string> warmup_ms{
         "warmup_ms", "name of the memory stream file used for preloading SL cache (warmstart)", ""};
+    Param<std::vector<std::string>> warmup_ms_cores{
+        "warmup_ms_cores",
+        "memory stream files for a unified warmstart of several cores, the first for core_0 and so on: each warms "
+        "its core's L2, and the SLC sees the streams interleaved",
+        "[]"_json};
     Param<std::string> warmstart_table_file{"warmstart_table_file", "file containing a warmstart table", ""};
     Param<json> warmstart_table{"warmstart_table", "warmstart the SLC with a table of addresses and states", "[]"_json};
     Param<bool> warmstart_uc_writeevict{
@@ -83,7 +88,21 @@ private:
     // void end_of_elaboration() override;
     void start_of_simulation() override;
 
+    // What a warmstart from memory streams did to the SLC
+    struct WarmupCounts
+    {
+        uint64_t fills{0};
+        uint64_t fill_invalid{0};
+        uint64_t hits{0};
+        uint64_t evicts{0};
+        uint64_t fill_again{0};
+        std::set<PhysAddr> lines;
+    };
+
     void warmstart_from_ms(const std::string& filename);
+    void warmstart_from_ms_cores(const std::vector<std::string>& filenames);
+    void warmstart_access(const ms::Access& ms_access, ampere::core::Core* core, const SAM* sam, WarmupCounts& counts);
+    static void print_warmup_counts(const WarmupCounts& counts);
     void warmstart_from_table(const json& json_table);
     std::optional<PhysAddr> warm(PhysAddr addr, WarmupInfo::Action action, const SAM* sam);
     std::optional<PhysAddr> warm(PhysAddr addr, chi::FinalState state, const SAM* sam);

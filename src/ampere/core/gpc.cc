@@ -44,8 +44,17 @@ GPC::GPC(const sc_core::sc_module_name& name) : Module(name)
                       "Can't enable commit bypass and commit delays at the same time");
     }
 
+    ++measuring;
+    ++gpcs;
     if (warmup_instructions == 0)
         start_measurement();
+}
+
+GPC::~GPC()
+{
+    --gpcs;
+    if (!stopped)
+        --measuring;
 }
 
 bool GPC::run()
@@ -471,8 +480,7 @@ void GPC::uop_commit_checker(const Uop& uop)
         // VA/PA in our traces.
         if (uop->phys_addr && uop->first_mem_uop && !uop->faulted && !uop->is_dc_zva() && !uop->instr_has_exception()
             && !uop->is_predicated() && !uop->is_gather() && !uop->is_scatter()
-            && uop->phys_addr.value()
-                   != uop->instructions.front()->archx_instruction->physical_address() + phyaddroffset)
+            && uop->phys_addr.value() != expected_pa(uop->instructions.front()->archx_instruction->physical_address()))
         {
             std::string msg(
                 fmt::format("Uop {:#d} committed with unexpected"
@@ -483,7 +491,7 @@ void GPC::uop_commit_checker(const Uop& uop)
                             uop->is_load() ? "load" : "store",
                             uop->pc().value(),
                             uop->virt_addr.value_or(VirtAddr(0xdeadbeef)).value(),
-                            uop->instructions.front()->archx_instruction->physical_address().value() + phyaddroffset,
+                            expected_pa(uop->instructions.front()->archx_instruction->physical_address()).value(),
                             uop->phys_addr.value_or(PhysAddr(0xdeadbeef)).value()));
             if (uop->virt_addr)
                 msg += "\n" + archx::debug_translation(driver_port, uop->virt_addr.value(), false /*data*/);
@@ -779,7 +787,7 @@ void GPC::instruction_commit_checker(const Instruction& instruction)
     // checking for valid translations while we're measuring performance is
     // adequate
     if (instrs_retired && !disable_translation_checker
-        && instruction->phys_addr != instruction->archx_instruction->program_counter_pa() + phyaddroffset)
+        && instruction->phys_addr != expected_pa(instruction->archx_instruction->program_counter_pa()))
     {
         std::string msg(
             fmt::format("Instruction committed with unexpected"
@@ -788,7 +796,7 @@ void GPC::instruction_commit_checker(const Instruction& instruction)
                         " modeled:  {:#x}\n",
                         instruction->archx_instruction->program_counter().value(),
                         instruction->archx_instruction->inum().id(),
-                        instruction->archx_instruction->program_counter_pa().value() + phyaddroffset,
+                        expected_pa(instruction->archx_instruction->program_counter_pa()).value(),
                         instruction->phys_addr.value()));
         msg += "\n"
                + archx::debug_translation(
@@ -990,6 +998,8 @@ void GPC::start_measurement(const Instruction& at_instruction)
         last_heartbeat_uops_retired_el[i].reset();
     }
     start_measurement_cycle = get_cycle();
+    if (gpcs > 1)
+        AMPERE_INFO("{} started measuring @ {} cycles, {}", name(), get_cycle(), sc_core::sc_time_stamp());
     last_heartbeat_cycle = get_cycle();
     cpu_time_start[1] = std::clock();
     wall_time_start[1] = std::chrono::steady_clock::now();
@@ -1003,8 +1013,16 @@ void GPC::stop_measurement(Event* stop_event)
 
     (*(stop_event ? stop_event : &ev_stop_measurement))(cycle_event_data(get_cycle()));
 
-    sc_core::sc_stop();
     stopped = true;
+    --measuring;
+    if (gpcs > 1)
+        AMPERE_INFO("{} stopped measuring @ {} cycles, {}; {} more to stop",
+                    name(),
+                    get_cycle(),
+                    sc_core::sc_time_stamp(),
+                    measuring);
+    if (measuring == 0)
+        sc_core::sc_stop();
 }
 
 void GPC::simulation_control(const Instruction& instruction, bool exclude_start)

@@ -1800,7 +1800,8 @@ bool LSU::dl1_tlb_access(Entry& e)
         e.uop->phys_addr = PhysAddr(page_base | untranslated_bits);
         e.page_size = dl1_tlb_result->page_size.value();
         if (dl1_tlb_result->phys_addr == 0x0_pa) {
-            e.uop->phys_addr = e.uop->instructions.front()->archx_instruction->physical_address();
+            auto pa = e.uop->instructions.front()->archx_instruction->physical_address();
+            e.uop->phys_addr = pa == 0x0_pa ? pa : pa + phyaddroffset;
         }
     }
     return true;

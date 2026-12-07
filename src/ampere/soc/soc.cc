@@ -446,8 +446,12 @@ std::set<NodeId> Soc::pmha_nodes() const
 void Soc::start_of_simulation()
 {
     if (warmstart_enable) {
+        AMPERE_ASSERT(warmup_ms.val().empty() || warmup_ms_cores.val().empty(),
+                      "set warmup_ms or warmup_ms_cores, not both");
         if (!warmup_ms.val().empty())
             warmstart_from_ms(warmup_ms);
+        if (!warmup_ms_cores.val().empty())
+            warmstart_from_ms_cores(warmup_ms_cores);
 
         if (!warmstart_table_file.val().empty()) {
             std::ifstream infile{warmstart_table_file.val()};
@@ -461,18 +465,51 @@ void Soc::start_of_simulation()
     }
 }
 
+namespace {
+
+// Reads the accesses of a memory stream in order. A v2 or later stream ends early at its END_MEMORY control
+// event when it is filtered through L1-sized caches (v3) or when only the SLC is warmed: see next().
+class WarmupStream
+{
+public:
+    WarmupStream(const std::string& filename, bool unified_warmstart)
+        : reader{filename.c_str()}, unified_warmstart{unified_warmstart}
+    {
+    }
+
+    bool next(ms::Access& access)
+    {
+        if (1 == reader.version())
+            return reader.ProtobufStreamReader::read(access);
+
+        while (reader.read(event)) {
+            if (event.has_control()) {
+                const auto& control = event.control();
+                // v2 memory streams filter through a 2MB cache, so we want to use the cache dump at the end to
+                // preload the L2. But v3 streams filter through L1-sized caches, so the L2 has already seen the
+                // correct traffic. Also, if we're only warming up the SLC then we should always ignore the
+                // core-cache-sized dump at the end of the stream.
+                if (control.type() == ms::Control_Type_END_MEMORY && (reader.version() == 3 || !unified_warmstart))
+                    return false;
+                continue;
+            }
+            AMPERE_ASSERT(event.has_access(), "Memory event has no access");
+            access.Swap(event.mutable_access());
+            return true;
+        }
+        return false;
+    }
+
+private:
+    ms::MemoryStreamReader reader;
+    ms::Event event;
+    bool unified_warmstart;
+};
+
+} // namespace
+
 void Soc::warmstart_from_ms(const std::string& filename)
 {
-    ms::MemoryStreamReader ms_reader(filename.c_str());
-    ms::Access ms_access;
-    ms::Event ms_event;
-    uint64_t warmup_fills{0};
-    uint64_t warmup_fill_invalid{0};
-    uint64_t warmup_hits{0};
-    uint64_t warmup_evicts{0};
-    uint64_t warmup_fill_again{0};
-    std::set<PhysAddr> warmup_lines;
-
     fmt::print(std::cout, "Warmstart: {} with file {}\n", unified_warmstart ? "Unified" : "SLC", filename);
 
     // Warmup transactions are injected from the "perspective" of a particular core or
@@ -498,87 +535,12 @@ void Soc::warmstart_from_ms(const std::string& filename)
     auto core = dynamic_cast<ampere::core::Core*>(warmup_node->second);
     AMPERE_ASSERT(!(unified_warmstart && !core), "Warmup node is not a core, can't run unified warmstart");
 
-    while (true) {
-        if (1 == ms_reader.version()) {
-            if (!ms_reader.ProtobufStreamReader::read(ms_access))
-                break;
-        } else {
-            if (!ms_reader.read(ms_event))
-                break;
-            if (ms_event.has_control()) {
-                const auto& control = ms_event.control();
-                // v2 memory streams filter through a 2MB cache, so we want to use the cache dump at the end to preload
-                // the L2. But v3 streams filter through L1-sized caches, so the L2 has already seen the correct
-                // traffic. Also, if we're only warming up the SLC then we should always ignore the core-cache-sized
-                // dump at the end of the stream.
-                if (control.type() == ms::Control_Type_END_MEMORY && (ms_reader.version() == 3 || !unified_warmstart))
-                    break;
-                continue;
-            }
-            AMPERE_ASSERT(ms_event.has_access(), "Memory event has no access");
-            ms_access.Swap(ms_event.mutable_access());
-        }
+    WarmupStream stream{filename, unified_warmstart};
+    WarmupCounts counts;
+    ms::Access ms_access;
 
-        // skip bogus PAs of zero
-        auto ms_addr = PhysAddr(ms_access.pa()).line_address();
-        if (ms_addr == 0x0_pa)
-            continue;
-
-        std::optional<PhysAddr> slc_victim;
-        std::optional<PhysAddr> slc_warmup_addr;
-        if (unified_warmstart) {
-            auto [l2_victim_addr, l2_victim_state] = core->warmstart_access(ms_access);
-
-            if (l2_victim_state != chi::FinalState::I) {
-                // L2 returned a victim, which means this access was a miss. So SLC will first see
-                // the L2 miss (which, if it hits in SLC, might invalidate a line), and then it
-                // will see a fill of the L2's victim.
-                auto read_action =
-                    (ms_access.type() == ms::Access_Type_WRITE) ? WarmupInfo::READ_UNIQUE : WarmupInfo::READ;
-                auto hit = warm(ms_addr, read_action, sam);
-                if (hit)
-                    warmup_hits++;
-
-                auto slc_fill_action =
-                    (l2_victim_state == chi::FinalState::UD) ? WarmupInfo::FILL_DIRTY : WarmupInfo::FILL_CLEAN;
-                slc_victim = warm(l2_victim_addr, slc_fill_action, sam);
-                slc_warmup_addr = l2_victim_addr;
-            }
-        } else {
-            // grab the access type
-            chi::FinalState state;
-            if (ms::Access_Type_WRITE == ms_access.type()) {
-                state = chi::FinalState::UD;
-            } else {
-                state = chi::FinalState::UC;
-
-                // disabling uc writeevict means only code and dirty data would
-                // use the SLC, and clean data would not be loaded
-                if (!warmstart_uc_writeevict && ms::Access_Source_DATA == ms_access.source())
-                    continue;
-            }
-
-            slc_victim = warm(ms_addr, state, sam);
-            slc_warmup_addr = ms_addr;
-        }
-
-        // Track warmup statistics, if we sent something to the SLC. slc_victim will be null
-        // on hit, 0 on a fill to invalid way, or address of the victim.
-        if (slc_warmup_addr) {
-            warmup_fills++;
-            auto [_, new_line] = warmup_lines.insert(*slc_warmup_addr);
-            if (!new_line)
-                warmup_fill_again++;
-            if (slc_victim) {
-                if (*slc_victim != 0x0_pa)
-                    warmup_evicts++;
-                else
-                    warmup_fill_invalid++;
-            } else {
-                warmup_hits++;
-            }
-        }
-
+    while (stream.next(ms_access)) {
+        warmstart_access(ms_access, core, sam, counts);
         // clear out to read next transaction
         ms_access.Clear();
     }
@@ -586,15 +548,147 @@ void Soc::warmstart_from_ms(const std::string& filename)
     if (unified_warmstart)
         core->warmstart_complete();
 
+    print_warmup_counts(counts);
+}
+
+void Soc::warmstart_from_ms_cores(const std::vector<std::string>& filenames)
+{
+    AMPERE_ASSERT(unified_warmstart, "warmup_ms_cores needs unified_warmstart");
+
+    // Core i is the device named core_i, and it must be a core: its stream warms its own L2, and what its L2
+    // evicts goes to the SLC through its own SAM.
+    std::vector<ampere::core::Core*> cores;
+    for (size_t i = 0; i < filenames.size(); ++i) {
+        auto core_name = fmt::format("core_{}", i);
+        auto it = std::find_if(device_index.begin(), device_index.end(), [&](const auto& dev) {
+            auto core = dynamic_cast<ampere::core::Core*>(dev.second);
+            return core && core_name == core->basename();
+        });
+        AMPERE_ASSERT(it != device_index.end(), "warmup_ms_cores: no core named {}", core_name);
+        cores.push_back(dynamic_cast<ampere::core::Core*>(it->second));
+        fmt::print(std::cout, "Warmstart: Unified for {} with file {}\n", core_name, filenames[i]);
+    }
+
+    // Each core's stream is the memory traffic of what that core ran before its trace, and the cores ran at the
+    // same time, so the streams are interleaved: the next access always comes from the stream that is least far
+    // along, by its share of accesses, so that all of them reach their ends together. A first pass counts each
+    // stream's accesses.
+    std::vector<uint64_t> total(filenames.size(), 0);
+    ms::Access ms_access;
+    for (size_t i = 0; i < filenames.size(); ++i) {
+        WarmupStream stream{filenames[i], true};
+        while (stream.next(ms_access))
+            ++total[i];
+        ms_access.Clear();
+    }
+
+    std::vector<std::unique_ptr<WarmupStream>> streams;
+    for (auto& filename : filenames)
+        streams.push_back(std::make_unique<WarmupStream>(filename, true));
+    std::vector<uint64_t> done(filenames.size(), 0);
+    std::vector<WarmupCounts> counts(filenames.size());
+
+    while (true) {
+        std::optional<size_t> pick;
+        for (size_t i = 0; i < streams.size(); ++i) {
+            if (done[i] == total[i])
+                continue;
+            // done[i] / total[i] < done[pick] / total[pick], without division
+            if (!pick || done[i] * total[*pick] < done[*pick] * total[i])
+                pick = i;
+        }
+        if (!pick)
+            break;
+
+        auto i = *pick;
+        AMPERE_ASSERT(streams[i]->next(ms_access), "{} ended before its counted {} accesses", filenames[i], total[i]);
+        if (auto offset = cores[i]->physical_address_offset(); offset && ms_access.pa())
+            ms_access.set_pa(ms_access.pa() + offset);
+        warmstart_access(ms_access, cores[i], cores[i]->get_sam(), counts[i]);
+        ms_access.Clear();
+        ++done[i];
+    }
+
+    for (size_t i = 0; i < cores.size(); ++i) {
+        cores[i]->warmstart_complete();
+        fmt::print(std::cout, "Warmstart: core_{}: ", i);
+        print_warmup_counts(counts[i]);
+    }
+}
+
+void Soc::warmstart_access(const ms::Access& ms_access, ampere::core::Core* core, const SAM* sam, WarmupCounts& counts)
+{
+    // skip bogus PAs of zero
+    auto ms_addr = PhysAddr(ms_access.pa()).line_address();
+    if (ms_addr == 0x0_pa)
+        return;
+
+    std::optional<PhysAddr> slc_victim;
+    std::optional<PhysAddr> slc_warmup_addr;
+    if (unified_warmstart) {
+        auto [l2_victim_addr, l2_victim_state] = core->warmstart_access(ms_access);
+
+        if (l2_victim_state != chi::FinalState::I) {
+            // L2 returned a victim, which means this access was a miss. So SLC will first see
+            // the L2 miss (which, if it hits in SLC, might invalidate a line), and then it
+            // will see a fill of the L2's victim.
+            auto read_action = (ms_access.type() == ms::Access_Type_WRITE) ? WarmupInfo::READ_UNIQUE : WarmupInfo::READ;
+            auto hit = warm(ms_addr, read_action, sam);
+            if (hit)
+                counts.hits++;
+
+            auto slc_fill_action =
+                (l2_victim_state == chi::FinalState::UD) ? WarmupInfo::FILL_DIRTY : WarmupInfo::FILL_CLEAN;
+            slc_victim = warm(l2_victim_addr, slc_fill_action, sam);
+            slc_warmup_addr = l2_victim_addr;
+        }
+    } else {
+        // grab the access type
+        chi::FinalState state;
+        if (ms::Access_Type_WRITE == ms_access.type()) {
+            state = chi::FinalState::UD;
+        } else {
+            state = chi::FinalState::UC;
+
+            // disabling uc writeevict means only code and dirty data would
+            // use the SLC, and clean data would not be loaded
+            if (!warmstart_uc_writeevict && ms::Access_Source_DATA == ms_access.source())
+                return;
+        }
+
+        slc_victim = warm(ms_addr, state, sam);
+        slc_warmup_addr = ms_addr;
+    }
+
+    // Track warmup statistics, if we sent something to the SLC. slc_victim will be null
+    // on hit, 0 on a fill to invalid way, or address of the victim.
+    if (slc_warmup_addr) {
+        counts.fills++;
+        auto [_, new_line] = counts.lines.insert(*slc_warmup_addr);
+        if (!new_line)
+            counts.fill_again++;
+        if (slc_victim) {
+            if (*slc_victim != 0x0_pa)
+                counts.evicts++;
+            else
+                counts.fill_invalid++;
+        } else {
+            counts.hits++;
+        }
+    }
+}
+
+void Soc::print_warmup_counts(const WarmupCounts& counts)
+{
     fmt::print(std::cout,
                "Warmstart: SLC completed {} fills with {} unique lines: {} fills to invalid way, {} hits, {} "
                "evicts, {} duplicate fills\n",
-               warmup_fills,
-               warmup_lines.size(),
-               warmup_fill_invalid,
-               warmup_hits,
-               warmup_evicts,
-               warmup_fill_again);
+               counts.fills,
+               counts.lines.size(),
+               counts.fill_invalid,
+               counts.hits,
+               counts.evicts,
+               counts.fill_again);
 }
 
 static chi::FinalState state_name_to_state(const std::string& state_name)
