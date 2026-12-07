@@ -497,10 +497,12 @@ void MMU::do_walks()
             pte_fetch_event(
                 otbentry.request, otb.event.otb_id(otbentry.otb_id), pwt.pte_addr[pwt.level], ev_level(pwt.level));
 
+            // The descriptor's own value is read at pte_addr (from the trace); the cache hierarchy sees it at the
+            // core's offset, like every other access of this core
             auto memreq = make_child<MemReq>(
                 mmureq,
                 otbentry.otb_id,
-                pwt.pte_addr[pwt.level],
+                pwt.pte_addr[pwt.level] + phyaddroffset,
                 mmureq->is_instruction && !unified_mmu ? MemOp::Requester::IMMU : MemOp::Requester::DMMU,
                 MemOp::Type::READ,
                 8,
@@ -532,7 +534,7 @@ void MMU::accept_pte_responses()
 
         // Ignore L2 response if we are not currently waiting on a PTE response from this PA
         if (otbentry.op != MMUOp::PageWalk || otbentry.ready || otbentry.executing || pwt.done
-            || pwt.pte_addr[pwt.level] != memresp->phys_addr)
+            || pwt.pte_addr[pwt.level] + phyaddroffset != memresp->phys_addr)
         {
             continue;
         }

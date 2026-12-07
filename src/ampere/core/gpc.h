@@ -79,6 +79,7 @@ public:
     Param<uint64_t> phyaddroffset{"phyaddroffset", "Offset physical address after translation", 0};
 
     explicit GPC(const sc_core::sc_module_name& name);
+    ~GPC() override;
     bool run() override;
     void credit_flush(Uop u);
 
@@ -183,6 +184,9 @@ private:
 
     void start_measurement(const Instruction& at_instruction = nullptr);
     void stop_measurement(Event* stop_event = nullptr);
+    // The physical address the model should have for one from the trace: phyaddroffset higher, except that
+    // an address of 0 (no translation) stays 0, as the MMU leaves it
+    PhysAddr expected_pa(PhysAddr trace_pa) const { return trace_pa == 0x0_pa ? trace_pa : trace_pa + phyaddroffset; }
     void simulation_control(const Instruction& instruction, bool exclude_start = false);
     void uop_commit_checker(const Uop& uop);
     void instruction_commit_checker(const Instruction& instruction);
@@ -213,6 +217,12 @@ private:
     bool idr_requested_flush{false};
     int swob_drain_timer{0};
     bool stopped{false};
+    // GPCs that have not stopped measuring. The simulation stops when the last of them stops, so in a
+    // multi-core system a core that finishes first keeps running, and keeps loading the shared caches and
+    // memory, while the others finish.
+    static inline unsigned measuring{0};
+    // GPCs in the simulation. With more than one, each logs when it starts and stops measuring.
+    static inline unsigned gpcs{0};
 
     bool warmup_state{true};
     archx::EL curr_el{archx::EL::EL0};

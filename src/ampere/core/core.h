@@ -55,6 +55,8 @@ public:
         return l2c.warmstart_access(ms_access, true);
     }
     void warmstart_complete() { l2c.warmstart_complete(); }
+    // What this core adds to every physical address (phyaddroffset of its L2C, MMUs and GPC)
+    uint64_t physical_address_offset() const { return l2c.physical_address_offset(); }
 
 protected:
     void end_of_elaboration() override;

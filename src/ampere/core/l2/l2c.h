@@ -69,6 +69,7 @@ class L2C : public mesh::MeshModule,
             public CoherencyValidationInterface<PhysAddr>
 {
 public:
+    uint64_t physical_address_offset() const { return phyaddroffset; }
     explicit L2C(const sc_core::sc_module_name& name);
 
     using mesh::MeshModule::MeshModule;
