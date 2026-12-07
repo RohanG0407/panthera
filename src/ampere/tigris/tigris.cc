@@ -191,7 +191,9 @@ Tigris::CacheLevel<upper_addr_t, prefetcher_t>::CacheLevel(const sc_core::sc_mod
 template<typename upper_addr_t, typename prefetcher_t>
 void Tigris::CacheLevel<upper_addr_t, prefetcher_t>::setup(const Tigris& tigris)
 {
-    core::OraclePrefetcher<prefetch_req_t>::try_owned_setup(prefetcher.get(), [&]() { return tigris.make_driver(); });
+    // Tigris numbers its memory requests in order, not by instruction
+    core::OraclePrefetcher<prefetch_req_t>::try_owned_setup(
+        prefetcher.get(), [&]() { return tigris.make_driver(); }, false);
 }
 
 template<typename upper_addr_t, typename prefetcher_t>

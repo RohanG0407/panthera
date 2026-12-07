@@ -16,9 +16,10 @@ Fetch OraclePrefetcher<Fetch>::make_prefetch_request(Fetch req, ProgramCounter a
 }
 
 template<>
-uint64_t OraclePrefetcher<Fetch>::request_access_hint(Fetch req) const
+std::optional<uint64_t> OraclePrefetcher<Fetch>::request_access_hint(Fetch req) const
 {
-    return req->fetch_id;
+    // A fetch is numbered by the fetch unit, not by instruction
+    return {};
 }
 
 template<>
@@ -45,9 +46,12 @@ MemReq OraclePrefetcher<MemReq>::make_prefetch_request(MemReq req, PhysAddr addr
 }
 
 template<>
-uint64_t OraclePrefetcher<MemReq>::request_access_hint(MemReq req) const
+std::optional<uint64_t> OraclePrefetcher<MemReq>::request_access_hint(MemReq req) const
 {
-    return req->id;
+    // Code requests carry the id of their fetch buffer entry
+    if (request_id_is_instruction && !is_code_request(req) && req->id > 0)
+        return req->id;
+    return {};
 }
 
 template<>
@@ -59,10 +63,16 @@ bool OraclePrefetcher<MemReq>::is_code_request(MemReq req) const
 template<>
 bool OraclePrefetcher<MemReq>::should_train(MemReq req) const
 {
+    // An LSU request carries its instruction's number, which is negative on
+    // the wrong path (archx::inum_t). The oracle's driver follows the correct
+    // path only, so a wrong-path access is not one it can place. Id 0 is no
+    // instruction's number (evictions use it), so it is found by address.
+    // Tigris counts its requests from 0, so they are never wrong-path.
     return !req->from_prefetch
            && ((include_code && req->origin == uarch_common::MemOp::ICF)
                || (include_data
-                   && (req->origin == uarch_common::MemOp::LSU || req->origin == uarch_common::MemOp::LSU_PREFETCH)));
+                   && (req->origin == uarch_common::MemOp::LSU || req->origin == uarch_common::MemOp::LSU_PREFETCH)
+                   && req->id >= 0));
 }
 
 CP_Oracle::CP_Oracle(sc_core::sc_module_name name) : OraclePrefetcher<Fetch>(name) {}

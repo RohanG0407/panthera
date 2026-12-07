@@ -36,7 +36,7 @@ BackendMemReq OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>:
     BackendMemReq req, VirtAddr addr, bool prefetch_into_requester);
 
 template<>
-uint64_t OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>::request_access_hint(
+std::optional<uint64_t> OraclePrefetcher<BackendMemReq, BackendPrefetcher<BackendMemReq>>::request_access_hint(
     BackendMemReq req) const;
 
 template<>
@@ -54,12 +54,7 @@ class L1P_Oracle : public OracleBackendPrefetcher<BackendMemReq>,
 public:
     explicit L1P_Oracle(sc_core::sc_module_name name);
 
-    std::optional<int64_t> instruction_access_hint(const archx::Instruction& instruction) const override
-    {
-        if (use_instruction_id_as_hint)
-            return instruction.inum().id();
-        return {};
-    }
+    bool instruction_hints() const override { return use_instruction_id_as_hint; }
 };
 
 } // namespace ampere::core
