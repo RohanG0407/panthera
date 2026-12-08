@@ -1213,6 +1213,10 @@ bool ICF::calc_can_write_iq()
 
 uint64_t ICF::write_queue(Fetch& fetch, uint64_t max_write_instrs)
 {
+    // A core that has stopped measuring takes nothing more from its trace (see GPC::stopped_measuring())
+    if (fetch_stopped && fetch_stopped())
+        return 0;
+
     // First, ensure we are not writing more instructions than we are allowed
     size_t can_write = fetch->num_instructions() - fetch->instructions_fetched();
     if (can_write > max_write_instrs) {
@@ -1345,7 +1349,7 @@ void ICF::loop_mode_fetch()
     }
 
     size_t instructions_written{0};
-    while (instruction_fifo.can_acquire() && !loop_fetch.empty()) {
+    while (instruction_fifo.can_acquire() && !loop_fetch.empty() && !(fetch_stopped && fetch_stopped())) {
         auto fetch = loop_fetch[loop_fetch_index];
 
         uint64_t can_write =

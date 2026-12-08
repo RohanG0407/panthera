@@ -956,7 +956,8 @@ void GPC::flush_uop(const Uop& uop)
 
 void GPC::check_for_braindeath()
 {
-    if (stash_only)
+    // A core that has stopped measuring commits nothing once it has drained, while the other cores finish
+    if (stash_only || stopped)
         return;
 
     if (get_cycle() - last_commit_cycle > brain_dead_limit) {

@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "ampere/archx/driver.h"
 #include "ampere/archx/flush_type.h"
 #include "ampere/core/coherency_validator.h"
@@ -71,6 +73,9 @@ public:
     void end_of_elaboration() override;
     bool address_resident(PhysAddr addr) const override;
     void dump(std::ostream& os) const override;
+
+    // Set by the core: true once it should take no more instructions from the driver
+    std::function<bool()> fetch_stopped;
 
     DriverPort driver_port;
     In<Fetch> fetch_port{"fsd"};

@@ -43,11 +43,16 @@ void Core::construct()
 
     ixu = std::make_unique<IXU>("ixu");
 
+    // The front end fetches nothing more once the core has stopped measuring: in a multi-core system the
+    // others may still be running, and this core's trace ends soon after its window
+    auto fetch_stopped = [this] { return gpc.stopped_measuring(); };
     if (perfect_frontend) {
         pfe = std::make_unique<PerfectFE>("pfe");
+        pfe->fetch_stopped = fetch_stopped;
     } else {
         bpu = std::make_unique<BPU>("bpu");
         icf = std::make_unique<ICF>("icf");
+        icf->fetch_stopped = fetch_stopped;
         immu = std::make_unique<MMU>("immu");
     }
 

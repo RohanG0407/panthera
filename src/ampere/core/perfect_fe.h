@@ -6,6 +6,8 @@
 #ifndef AMPERE_CORE_PERFECT_FE_H
 #define AMPERE_CORE_PERFECT_FE_H
 
+#include <functional>
+
 #include "ampere/archx/driver.h"
 #include "ampere/core/flush.h"
 #include "ampere/core/instruction.h"
@@ -29,6 +31,9 @@ public:
     bool run() override;
     bool address_resident(PhysAddr addr) const override;
     void dump(std::ostream&) const override;
+
+    // Set by the core: true once it should take no more instructions from the driver
+    std::function<bool()> fetch_stopped;
 
     DriverPort driver{"driver"};
     Out<Instruction> iq_write_port{"iq_write_port"};

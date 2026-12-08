@@ -82,6 +82,10 @@ public:
     ~GPC() override;
     bool run() override;
     void credit_flush(Uop u);
+    // Whether this core has stopped measuring. The core's front end fetches nothing more once it has: in a
+    // multi-core system the simulation goes on until every core has stopped, and this core's trace ends
+    // soon after its window.
+    bool stopped_measuring() const { return stopped; }
 
     DriverPort driver_port;
     In<Uop> dispatch_port{"dispatch"};
@@ -218,8 +222,8 @@ private:
     int swob_drain_timer{0};
     bool stopped{false};
     // GPCs that have not stopped measuring. The simulation stops when the last of them stops, so in a
-    // multi-core system a core that finishes first keeps running, and keeps loading the shared caches and
-    // memory, while the others finish.
+    // multi-core system a core that finishes first idles while the others finish: it fetches nothing more
+    // (see stopped_measuring()), completes what it has already fetched, and its caches keep their lines.
     static inline unsigned measuring{0};
     // GPCs in the simulation. With more than one, each logs when it starts and stops measuring.
     static inline unsigned gpcs{0};

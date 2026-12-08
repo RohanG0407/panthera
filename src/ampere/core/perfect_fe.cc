@@ -110,7 +110,8 @@ void PerfectFE::iq_stage()
     std::optional<ProgramCounter> last_pc;
     int taken_branches{0};
 
-    while (iq_write_port->can_put() && instruction_fifo.can_acquire()) {
+    // A core that has stopped measuring takes nothing more from its trace (see GPC::stopped_measuring())
+    while (iq_write_port->can_put() && instruction_fifo.can_acquire() && !(fetch_stopped && fetch_stopped())) {
         auto instruction = fetch_instruction();
         auto current_pc = instruction->archx_instruction->program_counter();
 
