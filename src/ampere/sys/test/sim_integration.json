@@ -100,5 +100,24 @@
             "{directory}/{name}.es"
         ]
     ]
+  },
+  {
+    "name": "sim_two_core_finished_core_idles",
+    "exe": "{panthera_root}/bin/amperesys",
+    "parameters": [
+        "-cfg", "{panthera_root}/config/model/sys/siryn-two-core.cfg",
+        "-sys.soc_0.core_0.instruction_stream_name", "{workload_path}",
+        "-sys.soc_0.core_0.gpc.max_instructions", "2000",
+        "-sys.soc_0.core_1.instruction_stream_name", "{workload_path}",
+        "-sys.soc_0.core_1.gpc.max_instructions", "400000"
+    ],
+    "evp": [
+        "@base.cfg"
+    ],
+    "post_sim": [
+        ["grep", "-q", "-E", "core_0\\.gpc stopped measuring .*; 1 more to stop", "{directory}/{name}.log"],
+        ["grep", "-q", "-E", "core_1\\.gpc stopped measuring .*; 0 more to stop", "{directory}/{name}.log"],
+        ["grep", "-q", "-E", "Panthera completed +: +[0-9,]+ cycles, +[0-9],[0-9][0-9][0-9] instructions total", "{directory}/{name}.log"]
+    ]
   }
 ]
