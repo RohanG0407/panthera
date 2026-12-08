@@ -47,7 +47,10 @@ The trace packages are on the lab's Panthera machine (beckham), in `~/Documents/
 sha256sum -c socialp2-r33-traces.tar.sha256 && tar -xf socialp2-r33-traces.tar
 ```
 
-A package has 80 windows: 40 snapshots of the workload on a pool of two vCPUs, one window a vCPU.
+A package has 80 windows: 40 snapshots of the workload on a pool of two vCPUs, one window a vCPU. Each
+window is simulated on its own, on one core: a snapshot's two windows are two separate runs, put together
+only when the speedups are worked out (section 6). So the simulation leaves out what the two cores did to
+each other, sharing the system cache and memory bandwidth; each run has them to itself.
 `windows/vV-NNN/` holds vCPU V of snapshot NNN: the instruction stream `vcpuV_0.is.xz` (20M instructions
 of warm-up, then 50M measured), the memory stream `vcpuV_0.ms.xz` and branch predictor state
 `vcpuV_0.bpu_warmup.json.gz` that warm the caches and predictor first.
