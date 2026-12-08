@@ -136,3 +136,53 @@ base-l2-4m     L2 4 MB, 8 ways        bank size 524288
 
 The 128 KB L1I has 32 ways because at 16 a way would be 8 KB, and a way bigger than a 4 KB page can hold
 one physical line in two sets, which the simulator does not allow (it stops on an inclusion check).
+
+## 6. The statistics
+
+Every run collects all of the simulator's counters, so nothing has to be turned on:
+
+- `vcpuV_0.summary.csv`: one row, 1,466 counters over the 50M measured instructions: the core, PMU events,
+  the L1I, L1D, L2 and TLBs, both prefetchers, the system cache, memory, and the top-down split of issue
+  slots.
+- `vcpuV_0.ts.csv`: the same counters every 10 microseconds of simulated time.
+- `vcpuV_0.sim.log`: the cycle count at every millionth instruction (`Heartbeat` lines) and the warm-up's
+  statistics.
+
+The study reports these, from `summary.csv`. Counter names are given without their `sys.soc_0.core_0.`
+prefix, and "/1K" is per 1,000 committed instructions (`gpc.instruction_commit`):
+
+```
+statistic                          counters
+IPC                                gpc.instruction_commit / gpc.cycle
+IPC of user and of kernel code     gpc.instruction_commit_measurement_EL0 / gpc.cycle_measurement_EL0, and _EL1
+kernel share of instructions       ..._measurement_EL1 over EL0 + EL1
+L1I misses /1K                     pmu.l1i_cache_refill
+L1D misses /1K, demand loads       pmu.l1d_cache_lmiss_rd
+L1D refills /1K, with prefetches   pmu.l1d_cache_refill_rd + pmu.l1d_cache_refill_prfm
+L2 code misses /1K                 pmu.l2i_cache_lmiss
+L2 data misses /1K, demand         pmu.l2d_cache_lmiss_rd
+L2 refills /1K                     pmu.l2d_cache_refill
+branch mispredicts /1K             pmu.br_mis_pred_retired
+DRAM reads /1K                     pmu.bus_access_rd (the core's reads past its L2, prefetches included)
+L2 bank conflicts /1K              l2c.needed_banks_busy
+L1D prefetches /1K                 lsu.prefetcher.launch
+  share used, share late (PCP)     lsu.prefetcher.pcp.demand_hit_cacheline, .pcp.demand_hit_ofb, over .pcp.fill
+L2 prefetches /1K                  l2c.prefetcher.launch
+  share used                       l2c.prefetcher.hit over l2c.prefetcher.fill
+oracle requests it could not place l2c.prefetcher.context_unknown (or lsu.) over .trigger
+top-down shares of issue slots    tda.l1.backend, tda.l2.backend_memory, tda.l2.backend_core,
+                                   tda.l2.frontend_latency (from Panthera's rollup, below)
+```
+
+The top-down shares are not columns of `summary.csv`: Panthera's rollup works them out from it, into
+`rollup.by_trace.csv` in the current directory:
+
+```bash
+$PANTHERA/bin/panthera rollup --summary-csv vcpu0_0.summary.csv --formula $PANTHERA/config/rollup/rollup_formula.py
+```
+
+Speedup of a configuration over `base` is worked out per window pair: a snapshot's two windows make a pair,
+and a pair's CPI weights each vCPU's CPI by the instructions that vCPU ran over the 40 snapshots
+(`snapshot/insn_count.txt` in the package). The speedup is the mean over the 40 pairs of base's pair CPI
+over the configuration's, minus 1, with a 95% interval of 1.96 standard errors. "Misses removed per 100
+prefetches" is base's misses minus the configuration's, per 100 prefetches launched.
