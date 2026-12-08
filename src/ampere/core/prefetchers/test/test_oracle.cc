@@ -294,6 +294,36 @@ TEST_F(OraclePrefetcherCodeTest, CodeRequestFoundByAddress)
     prefetcher.train(0, req, false, false, true, {});
 }
 
+TEST_F(OraclePrefetcherCodeTest, CodeRequestNearTheCoreIsFound)
+{
+    // The load of instruction 100 is data access 98 (instruction 10 records
+    // none), whose prefetch, access 130, is on line 132. Line 8 holds
+    // instructions 128 to 143, just ahead of the core: the code request is
+    // access 127, whose prefetch, access 159 (instruction 160), is on line 10.
+    {
+        testing::InSequence seq;
+        EXPECT_CALL(prefetch_requests, put(MemReqAddr(line_addr(132))));
+        EXPECT_CALL(prefetch_requests, put(MemReqAddr(line_addr(10))));
+    }
+
+    prefetcher.train(0, make_load(100, line_addr(100)), false, false, true, {});
+    prefetcher.train(0, make<MemReq>(MemReqObj::code(3, line_addr(8))), false, false, true, {});
+    EXPECT_EQ(event_count("prefetcher.context_unknown"), 0);
+}
+
+TEST_F(OraclePrefetcherCodeTest, CodeRequestFarFromTheCoreIsUnknown)
+{
+    // Line 1250 holds instructions 20000 to 20015, far past the core at
+    // instruction 100. Without a bound, the oracle would read the stream up to
+    // there and jump to it.
+    EXPECT_CALL(prefetch_requests, put(MemReqAddr(line_addr(132)))).Times(1);
+
+    prefetcher.train(0, make_load(100, line_addr(100)), false, false, true, {});
+    prefetcher.train(0, make<MemReq>(MemReqObj::code(3, line_addr(1250))), false, false, true, {});
+    EXPECT_EQ(event_count("prefetcher.context_unknown"), 1);
+    EXPECT_LT(fetched, 20000);
+}
+
 struct L1OraclePrefetcherTest : ampere::core::TestModule, LongStream
 {
     archx::MockDriver driver;

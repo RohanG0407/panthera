@@ -53,6 +53,11 @@ protected:
     static constexpr uint64_t NEXTADDR_LOOK_AHEAD_RATIO = 1;
     static constexpr uint64_t MAX_NEXTADDR_LOOK_AHEAD = ACCESSES_PER_BLOCK * NEXTADDR_LOOK_AHEAD_RATIO;
 
+    // A code request beside data requests is looked for from this many code accesses (one an instruction)
+    // before, to this many after, the latest instruction a data request has come from (see train_impl())
+    static constexpr uint64_t CODE_LOCATE_BEHIND = ACCESSES_PER_BLOCK;
+    static constexpr uint64_t CODE_LOCATE_AHEAD = ACCESSES_PER_BLOCK * 4;
+
 public:
     // Says whether a physical line is in the cache that the oracle prefetches into
     using Residency = std::function<bool(PhysAddr)>;
@@ -96,7 +101,19 @@ public:
         std::optional<uint64_t> hint;
         if (instruction_hints())
             hint = request_access_hint(req);
-        auto location = locate(tracking.accesses, past_access, current_access, addr, hint);
+        if (hint)
+            latest_instruction = std::max(latest_instruction.value_or(0), *hint);
+
+        // A code request carries no instruction number, so it is found by its address. Searched for without
+        // a bound, a line the core fetched that the trace does not show soon after the oracle's place, because
+        // the front end fetched it ahead or on a wrong path, matches a later run of the same code, possibly
+        // millions of instructions on: the oracle jumps there and reads the trace that far ahead. So when data
+        // requests show where the core is, a code request is looked for only near there.
+        Location location;
+        if (!is_code && !hint && latest_instruction && is_code_request(req))
+            location = locate_code_near(tracking.accesses, addr, *latest_instruction);
+        else
+            location = locate(tracking.accesses, past_access, current_access, addr, hint);
         if (auto req_access = location.access; req_access) {
             event.trigger(req, event.access_distance(*req_access - current_access));
             current_access = *req_access;
@@ -237,6 +254,10 @@ protected:
 
     // The core's LSU gives a request the number of its instruction as its id; Tigris counts its requests
     bool request_id_is_instruction = true;
+
+    // The latest instruction a request has come from that carries its instruction's number: how far the
+    // core has got
+    std::optional<uint64_t> latest_instruction;
 
     // Whether an access's line is in the cache or on its way there, so that prefetching it would do nothing.
     // phys is the access's physical line, or 0 if it is not known.
@@ -628,6 +649,40 @@ protected:
                             from_access,
                             to_access,
                             accesses.empty() ? 0 : accesses.back().access_offset));
+        }
+    }
+
+    // The first access recorded for an instruction or a later one, reading the driver up to it if need be.
+    // Needs accesses keyed by instruction number (instruction_hints()).
+    std::optional<uint64_t> access_of_instruction(AccessList& accesses, uint64_t instruction)
+    {
+        while (accesses.empty() || accesses.back().last_hint() < instruction) {
+            auto added = populate();
+            if (!added && (accesses.empty() || accesses.back().accesses.empty()))
+                break;
+        }
+        for (const auto& block : accesses)
+            if (auto it = block.access_hint.lower_bound(instruction); it != block.access_hint.end())
+                return it->second + block.access_offset;
+        return {};
+    }
+
+    // Look for a code request's line from CODE_LOCATE_BEHIND accesses before, to CODE_LOCATE_AHEAD after,
+    // the code access of the given instruction. A line not found there is context unknown, and the oracle
+    // keeps its place.
+    Location locate_code_near(AccessList& accesses, addr_t addr, uint64_t instruction)
+    {
+        auto anchor = access_of_instruction(accesses, instruction);
+        if (!anchor)
+            return {};
+        auto from = *anchor > CODE_LOCATE_BEHIND ? *anchor - CODE_LOCATE_BEHIND : 0;
+        // The search never reaches back past from, so drop the blocks well behind it. Without this, code
+        // blocks would pile up while code requests go unfound and data requests read the driver on.
+        cleanup(accesses, from);
+        try {
+            return {do_or_populate<CODE_LOCATE_AHEAD>(&Accesses::locate, accesses, from, *anchor, addr)};
+        } catch (const std::out_of_range&) {
+            return {};
         }
     }
 
