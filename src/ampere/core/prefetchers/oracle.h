@@ -102,16 +102,18 @@ public:
         if (instruction_hints())
             hint = request_access_hint(req);
         if (hint)
-            latest_instruction = std::max(latest_instruction.value_or(0), *hint);
+            latest_instruction = std::max(latest_instruction, *hint);
 
         // A code request carries no instruction number, so it is found by its address. Searched for without
         // a bound, a line the core fetched that the trace does not show soon after the oracle's place, because
         // the front end fetched it ahead or on a wrong path, matches a later run of the same code, possibly
-        // millions of instructions on: the oracle jumps there and reads the trace that far ahead. So when data
-        // requests show where the core is, a code request is looked for only near there.
+        // millions of instructions on: the oracle jumps there and reads the trace that far ahead, or gives up
+        // and stops the simulation. So when data requests carry their instruction's number, a code request is
+        // looked for only near the latest of them, or near the start before the first one arrives (code
+        // misses at the start of a run, while the warmed L1D still hits).
         Location location;
-        if (!is_code && !hint && latest_instruction && is_code_request(req))
-            location = locate_code_near(tracking.accesses, addr, *latest_instruction);
+        if (!is_code && !hint && instruction_hints() && request_id_is_instruction && is_code_request(req))
+            location = locate_code_near(tracking.accesses, addr, latest_instruction);
         else
             location = locate(tracking.accesses, past_access, current_access, addr, hint);
         if (auto req_access = location.access; req_access) {
@@ -256,8 +258,8 @@ protected:
     bool request_id_is_instruction = true;
 
     // The latest instruction a request has come from that carries its instruction's number: how far the
-    // core has got
-    std::optional<uint64_t> latest_instruction;
+    // core has got. 0, the start of the stream, until the first such request.
+    uint64_t latest_instruction = 0;
 
     // Whether an access's line is in the cache or on its way there, so that prefetching it would do nothing.
     // phys is the access's physical line, or 0 if it is not known.
