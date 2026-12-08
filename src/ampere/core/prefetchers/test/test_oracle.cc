@@ -324,6 +324,19 @@ TEST_F(OraclePrefetcherCodeTest, CodeRequestFarFromTheCoreIsUnknown)
     EXPECT_LT(fetched, 20000);
 }
 
+TEST_F(OraclePrefetcherCodeTest, CodeRequestBeforeAnyDataRequestIsLookedForNearTheStart)
+{
+    // At the start of a run the warmed L1D can hit while code misses, so a code
+    // request can reach the L2 before any load does. Line 1250 (instructions
+    // 20000 to 20015) is far past the start: without a bound the oracle would
+    // read the stream up to there, or give up and stop the simulation.
+    EXPECT_CALL(prefetch_requests, put(_)).Times(0);
+
+    prefetcher.train(0, make<MemReq>(MemReqObj::code(3, line_addr(1250))), false, false, true, {});
+    EXPECT_EQ(event_count("prefetcher.context_unknown"), 1);
+    EXPECT_LT(fetched, 20000);
+}
+
 struct L1OraclePrefetcherTest : ampere::core::TestModule, LongStream
 {
     archx::MockDriver driver;
