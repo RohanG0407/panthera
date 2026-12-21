@@ -45,7 +45,9 @@ void Core::construct()
 
     // The front end fetches nothing more once the core has stopped measuring: in a multi-core system the
     // others may still be running, and this core's trace ends soon after its window
-    auto fetch_stopped = [this] { return gpc.stopped_measuring(); };
+    auto fetch_stopped = [this] {
+        return gpc.stopped_measuring();
+    };
     if (perfect_frontend) {
         pfe = std::make_unique<PerfectFE>("pfe");
         pfe->fetch_stopped = fetch_stopped;
