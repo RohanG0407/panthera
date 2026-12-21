@@ -432,6 +432,13 @@ public:
     Read<PhysAddr> pmu_l2_miss_in{"pmu_l2_miss_in"};
     Out<bool> pmu_oldest_load_mem_out{"pmu_oldest_load_mem_out"};
 
+    // Some load, the oldest or not, is outstanding; waits on an L1D fill or a fill buffer; waits on a fill that missed
+    // the L2. Sent every time the LSU runs, for the IDR's memory-bound stall counts in the sense of Intel's top-down
+    // analysis.
+    Out<bool> pmu_any_load_outstanding_out{"pmu_any_load_outstanding_out"};
+    Out<bool> pmu_any_load_l1_miss_out{"pmu_any_load_l1_miss_out"};
+    Out<bool> pmu_any_load_l2_miss_out{"pmu_any_load_l2_miss_out"};
+
     In<bool> l2_no_pending_stores_in{"l2_no_pending_stores_in"};
     In<bool> l2_barrier_in{"l2_barrier_in"};
     In<bool> l2_store_release_in{"l2_store_release_in"};

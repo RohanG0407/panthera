@@ -475,6 +475,10 @@ public:
         idr.pmu_oldest_ldst_valid.bind(pmu_ldst_valid_in_mock);
         idr.pmu_oldest_ldst_atomic.bind(pmu_ldst_atomic_in_mock);
         idr.pmu_oldest_load_st_wait.bind(pmu_load_st_wait_in_mock);
+        idr.pmu_any_load_l1_miss.bind(pmu_any_load_l1_miss_in_mock);
+        idr.pmu_any_load_l2_miss.bind(pmu_any_load_l2_miss_in_mock);
+        idr.pmu_any_load_outstanding.bind(pmu_any_load_outstanding_in_mock);
+        idr.pmu_uop_issued.bind(pmu_uop_issued_in_mock);
         idr.feq_credit_return.bind(feq_credit_releaser);
         idr.frontend_stall.bind(frontend_stall);
         idr.lsu_mem_rob_preview_port.bind(uop_preview_rob);
@@ -517,6 +521,10 @@ public:
     NiceMock<MockPMUReader> pmu_ldst_valid_in_mock;
     NiceMock<MockPMUReader> pmu_ldst_atomic_in_mock;
     NiceMock<MockPMUReader> pmu_load_st_wait_in_mock;
+    NiceMock<MockPMUReader> pmu_any_load_l1_miss_in_mock;
+    NiceMock<MockPMUReader> pmu_any_load_l2_miss_in_mock;
+    NiceMock<MockPMUReader> pmu_any_load_outstanding_in_mock;
+    NiceMock<MockPMUReader> pmu_uop_issued_in_mock;
     CreditPool feq_credits{"feq"};
     NiceMock<MockPutter<core::Uop>> uop_preview_rob;
     NiceMock<MockTaker<bool>> rob_empty_in_mock;
@@ -748,6 +756,79 @@ TEST_F(IDRTest, FlushThrowsAwayPendingUops)
     EXPECT_EQ(top.uc.uops[4]->instructions.front()->archx_instruction->program_counter(), ProgramCounter{0x2040});
 
     top.uc.clear();
+}
+
+class IDRBackendStallMemTest : public IDRTest
+{
+protected:
+    // With one LOB entry, the second load waits for the first one's credit to come back. The loads are in
+    // different uop quads, as in WillAwaitCreditReturnToDispatchSecondLoad.
+    std::uint64_t run_until_lob_stalls(Top& top)
+    {
+        top.ig.set_max_instructions(8);
+        for (std::uint64_t pc : {0x1040, 0x1050}) {
+            top.ig.add_instruction(0x38604800, ProgramCounter{pc});
+            for (std::uint64_t i = 1; i < 4; i++)
+                top.ig.add_instruction(archx::nop_opcode, ProgramCounter{pc + 4 * i});
+        }
+        tick();
+        lsu_reports = false;
+        tick(7);
+        return count("top.idr.backend_stall");
+    }
+
+    // The LSU runs, and reports, only in the first cycle, long before the stall
+    bool lsu_reports = true;
+
+    std::uint64_t count(const char* event_name)
+    {
+        return dynamic_cast<EventStreamDummy*>(get_environment()->event_stream.get())->get_event_count(event_name);
+    }
+
+    void SetUp() override
+    {
+        set("top.idr.lob.size", 1);
+        get_environment()->event_stream.reset(new EventStreamDummy(nullptr));
+        get_environment()->event_stream->enable();
+    }
+};
+
+// The LSU reports whether some load waits on a miss only when it runs, so the IDR holds its last report. Here the
+// report arrives in the first cycle, and the stall long after it is memory bound.
+TEST_F(IDRBackendStallMemTest, HoldsTheLastLsuReport)
+{
+    Top top("top");
+    for (auto* lsu_report :
+         {&top.pmu_any_load_outstanding_in_mock, &top.pmu_any_load_l1_miss_in_mock, &top.pmu_any_load_l2_miss_in_mock})
+    {
+        EXPECT_CALL(*lsu_report, can_read()).WillRepeatedly([&] { return lsu_reports; });
+        EXPECT_CALL(*lsu_report, read()).WillRepeatedly(Return(true));
+    }
+
+    auto stalls = run_until_lob_stalls(top);
+
+    EXPECT_GT(stalls, 0u);
+    EXPECT_EQ(count("top.idr.backend_stall_no_exec"), stalls);
+    EXPECT_EQ(count("top.idr.backend_stall_mem"), stalls);
+    EXPECT_EQ(count("top.idr.backend_stall_l1d_miss"), stalls);
+    EXPECT_EQ(count("top.idr.backend_stall_l2_miss"), stalls);
+}
+
+// As in Intel's CYCLE_ACTIVITY.STALLS_*, a stall counts only in a cycle in which no uop executes
+TEST_F(IDRBackendStallMemTest, CountsOnlyExecutionStalls)
+{
+    Top top("top");
+    EXPECT_CALL(top.pmu_any_load_l1_miss_in_mock, can_read()).WillRepeatedly(Return(true));
+    EXPECT_CALL(top.pmu_any_load_l1_miss_in_mock, read()).WillRepeatedly(Return(true));
+    EXPECT_CALL(top.pmu_uop_issued_in_mock, can_read()).WillRepeatedly(Return(true));
+    EXPECT_CALL(top.pmu_uop_issued_in_mock, read()).WillRepeatedly(Return(true));
+
+    auto stalls = run_until_lob_stalls(top);
+
+    EXPECT_GT(stalls, 0u);
+    EXPECT_EQ(count("top.idr.backend_stall_no_exec"), 0u);
+    EXPECT_EQ(count("top.idr.backend_stall_mem"), 0u);
+    EXPECT_EQ(count("top.idr.backend_stall_l1d_miss"), 0u);
 }
 
 TEST_F(IDRTest, UopDecoderAlignment_5Singles)

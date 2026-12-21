@@ -315,6 +315,10 @@ public:
     Read<bool> pmu_oldest_ldst_valid{"pmu_oldest_ldst_valid"};
     Read<bool> pmu_oldest_ldst_atomic{"pmu_oldest_ldst_atomic"};
     Read<bool> pmu_oldest_load_st_wait{"pmu_oldest_load_st_wait"};
+    Read<bool> pmu_any_load_l1_miss{"pmu_any_load_l1_miss"};
+    Read<bool> pmu_any_load_l2_miss{"pmu_any_load_l2_miss"};
+    Read<bool> pmu_any_load_outstanding{"pmu_any_load_outstanding"};
+    Read<bool> pmu_uop_issued{"pmu_uop_issued"};
 
     Read<bool> pmu_frontend_cache_miss{"pmu_frontend_cache_miss"};
     Read<bool> pmu_frontend_tlb_miss{"pmu_frontend_tlb_miss"};
@@ -461,6 +465,24 @@ private:
     Event ev_backend_stall{"backend_stall",
                            "Uop failed to dispatch due to backend unable to accept uops. Excludes pre-drain and "
                            "post-drain dispatch stalls (IDR_STALL_DRAIN)"};
+    // Back-end stalls split as in Intel's top-down analysis. Its CYCLE_ACTIVITY.STALLS_TOTAL, STALLS_MEM_ANY,
+    // STALLS_L1D_MISS and STALLS_L2_MISS count execution stalls, cycles in which no uop executes, and the last three
+    // only while some load, not necessarily the oldest, is outstanding, waits on an L1D miss or waits on an L2 miss.
+    // The memory-bound share of backend_stall is backend_stall_mem / backend_stall_no_exec, which leaves out the
+    // cycles with few uops executing that Intel's ratio also counts. backend_stall_mem less backend_stall_l1d_miss
+    // corresponds to Intel's L1 Bound plus Store Bound.
+    Event ev_backend_stall_no_exec{"backend_stall_no_exec",
+                                   "A backend_stall cycle in which the IXU issued no uop that executes"};
+    Event ev_backend_stall_mem{"backend_stall_mem",
+                               "A backend_stall_no_exec cycle in which some load has issued to the LSU and not "
+                               "completed, or the uop group needs the store buffer and it is full"};
+    Event ev_backend_stall_l1d_miss{
+        "backend_stall_l1d_miss",
+        "A backend_stall_no_exec cycle in which some load waits on an L1D fill, a fill buffer or an atomic executed "
+        "in the L2"};
+    Event ev_backend_stall_l2_miss{
+        "backend_stall_l2_miss",
+        "A backend_stall_no_exec cycle in which some load waits on an L1D fill that missed the L2"};
     Event ev_fe_bw{"fe_bw", "Frontend BW defined as instructions/non-backend-stalled cycle"};
     Event ev_idr_uop{"idr_uop", "IDR encountered IDR-executed uop and marked it as complete"};
     Event ev_uop_store_type{"uop_store_type", "Uop store type"};
@@ -565,6 +587,12 @@ private:
     // IXU & FSU scheduler signals for PMUs
     std::vector<bool> pmu_stall_busy;
     std::vector<bool> pmu_stall_ilock;
+    // The LSU sends these only when it runs, and its loads do not change while it does not, so they hold until the
+    // next update. The IXU issues nothing in a cycle in which it does not run, so uop_issued does not hold.
+    bool any_load_l1_miss{false};
+    bool any_load_l2_miss{false};
+    bool any_load_outstanding{false};
+    bool uop_issued{false};
 
     uint64_t spec_rf_table[util::enum_max_numeric_size<archx::LReg>()]{0};
     Credit committed_rf_table[util::enum_max_numeric_size<archx::LReg>()];
@@ -644,6 +672,7 @@ private:
     void check_self_sync(UopGroup& uop_row) const;
     bool update_swob(UopGroup& uop_group);
     void pmu_backend_events(Txn txn, const ResourceVector& resource);
+    void backend_stall_mem_events(const ResourceVector& resource);
     void pmu_events();
 
     void dump(std::ostream&) const override;

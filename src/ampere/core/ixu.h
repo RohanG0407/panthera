@@ -400,6 +400,8 @@ public:
 
     Out<std::vector<bool>> pmu_stall_xu_busy{"pmu_stall_xu_busy"};
     Out<std::vector<bool>> pmu_stall_ilock{"pmu_stall_ilock"};
+    // Some uop issued this cycle and was not canceled, for the IDR's execution-stall counts
+    Out<bool> pmu_uop_issued{"pmu_uop_issued"};
 
     sc_core::sc_vector<Out<Uop>> mem_issue_port{"mem_issue", num_execution_units};
     sc_core::sc_vector<In<Uop>> writeback_xu{"writeback_xu", num_execution_units};
@@ -684,6 +686,7 @@ private:
     void issue_i2f_to_fsu_pipe(const Uop& uop);
 
     bool issued_slow_int{false};
+    bool uop_issued_this_cycle{false};
 
     // Count of insertions, minus non-canceled issues and second issues of double-issue uops.
     // Don't count first issue of double-issue uops.
