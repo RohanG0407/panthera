@@ -1428,7 +1428,13 @@ LSU::ForwardingMatches LSU::forwarding_matches(SLOBEntry& entry, uint64_t oldest
                 auto match = matches.check_unknown(st_uop->alloc_id, st_uop->is_stack_source());
                 match->true_match = address_range_a_intersects_b(
                     *st_uop->virt_addr, st_uop->mem_datasize(), *entry.uop->virt_addr, entry.uop->mem_datasize(), 1);
-                match->true_match |= (entry.uop->is_acquire() && st_uop->is_release());
+                // An acquire must not execute ahead of an older release, so it counts as a match whatever the
+                // addresses. The oracle can be told to skip the release instead, where the core lets acquires skip.
+                if (entry.uop->is_acquire() && st_uop->is_release()) {
+                    match->oracle_skips_release =
+                        enable_oracle_store_forwarding && !oracle_acquire_waits_on_release && acquire_can_skip;
+                    match->true_match |= !match->oracle_skips_release;
+                }
             } else {
                 auto& sob_entry = sob_iter->second;
                 auto [skip, match] = matches.check(st_uop->alloc_id, sob_entry, entry);
@@ -1514,6 +1520,11 @@ LSU::ForwardingResult LSU::load_store_forward_checks(LOBEntry& lob_entry)
             if (enable_oracle_store_forwarding) {
                 if (match.true_match)
                     return {WakeCode::ST_ADDR, RecycleReason::UNKNOWN_STA, match.alloc_id};
+                // The acquire skips the release as it does when the predictor says skip, and pays the same: the
+                // release scrubs it if it has its data, and without skip_miss_proceeds it sleeps on the release if
+                // it misses the L1
+                if (match.oracle_skips_release)
+                    lob_entry.skip_unknown_store(match.alloc_id);
                 continue;
             }
 
@@ -1546,10 +1557,7 @@ LSU::ForwardingResult LSU::load_store_forward_checks(LOBEntry& lob_entry)
                     return {WakeCode::ST_ADDR, RecycleReason::UNKNOWN_STA, match.alloc_id};
                 }
 
-                lob_entry.skipped_unknown_store = true;
-                lob_entry.skipped_unknown_store_this_pass = true;
-                lob_entry.skipped_store_id = match.alloc_id;
-                lob_entry.oldest_skipped_store = match.alloc_id;
+                lob_entry.skip_unknown_store(match.alloc_id);
 
                 // On newer cores we only walk partial matches, ignoring any intervening unknowns.
                 // By doing 'continue' here we will ignore this unknown and keep looking backward
