@@ -427,14 +427,22 @@ void IDR::pmu_events()
     else
         pmu_stall_ilock.clear();
 
-    // For backend_stall_mem_events, every cycle so that no update from the LSU is missed
-    if (pmu_any_load_l1_miss->can_read())
-        any_load_l1_miss = pmu_any_load_l1_miss->read();
-    if (pmu_any_load_l2_miss->can_read())
-        any_load_l2_miss = pmu_any_load_l2_miss->read();
-    if (pmu_any_load_outstanding->can_read())
-        any_load_outstanding = pmu_any_load_outstanding->read();
+    // For backend_stall_mem_events and pmu_backend_events, every cycle so that no update from the LSU is missed
+    auto hold = [](Read<bool>& port, bool& value) {
+        if (port->can_read())
+            value = port->read();
+    };
+    hold(pmu_any_load_outstanding, any_load_outstanding);
+    hold(pmu_any_load_l1_miss, any_load_l1_miss);
+    hold(pmu_any_load_l2_miss, any_load_l2_miss);
     uop_issued = pmu_uop_issued->can_read() && pmu_uop_issued->read();
+    hold(pmu_oldest_load_tlb_miss, oldest_load_tlb_miss);
+    hold(pmu_oldest_load_cache_miss, oldest_load_cache_miss);
+    hold(pmu_oldest_load_ofb_full, oldest_load_ofb_full);
+    hold(pmu_oldest_load_mem_miss, oldest_load_mem_miss);
+    hold(pmu_oldest_ldst_valid, oldest_ldst_valid);
+    hold(pmu_oldest_ldst_atomic, oldest_ldst_atomic);
+    hold(pmu_oldest_load_st_wait, oldest_load_st_wait);
 
     auto rename_group = idr_pipe[idr_pipe.size() - 1];
     bool rename_empty = !rename_group.initialized();
@@ -2071,26 +2079,30 @@ void IDR::backend_stall_mem_events(const ResourceVector& resource)
         ev_backend_stall_l2_miss();
 }
 
-void IDR::pmu_backend_events(Txn txn, const ResourceVector& resource)
+void IDR::pmu_backend_events(Txn txn, const ResourceVector& resource, bool backend_stall)
 {
-    if (pmu_oldest_load_mem_miss->can_read() && pmu_oldest_load_mem_miss->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_MEM));
-    else if (pmu_oldest_load_cache_miss->can_read() && pmu_oldest_load_cache_miss->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_L1D));
-    else if (pmu_oldest_load_tlb_miss->can_read() && pmu_oldest_load_tlb_miss->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_TLB));
+    // The STALL_BACKEND_* events from the oldest load or store count only in backend_stall cycles, so that
+    // STALL_BACKEND_MEMBOUND is a subset of STALL_BACKEND. A BOB ID stall can count as a frontend stall instead.
+    if (backend_stall) {
+        if (oldest_load_mem_miss)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_MEM));
+        else if (oldest_load_cache_miss)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_L1D));
+        else if (oldest_load_tlb_miss)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_TLB));
 
-    if (pmu_oldest_load_ofb_full->can_read() && pmu_oldest_load_ofb_full->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_OFB_FULL));
+        if (oldest_load_ofb_full)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_OFB_FULL));
 
-    if (pmu_oldest_ldst_valid->can_read() && pmu_oldest_ldst_valid->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_MEMBOUND));
+        if (oldest_ldst_valid)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_MEMBOUND));
 
-    if (pmu_oldest_load_st_wait->can_read() && pmu_oldest_load_st_wait->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_LD_WAIT_ON_ST));
+        if (oldest_load_st_wait)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_LD_WAIT_ON_ST));
 
-    if (pmu_oldest_ldst_atomic->can_read() && pmu_oldest_ldst_atomic->read())
-        ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_ATOMIC));
+        if (oldest_ldst_atomic)
+            ev_pmu(txn, ev_num(archx::PMU::STALL_BACKEND_ATOMIC));
+    }
 
     std::vector<bool> stall_backend_busy(sch.size(), false);
     std::vector<bool> stall_backend_ilock(sch.size(), false);
@@ -3200,7 +3212,8 @@ bool IDR::rename(Pipeline<UopGroup>::Data uop_group)
             waiting_for_flush = true;
         }
     } else {
-        if ((!bob_stall_is_backend_stall) && (!resource_vector[buffer_resource_id(BufferResource::BOB)])) {
+        const bool frontend = !bob_stall_is_backend_stall && !resource_vector[buffer_resource_id(BufferResource::BOB)];
+        if (frontend) {
             // In Furiosa RTL, BOB ID stalls count as frontend stalls and
             // inhibit backend stalls for any cycle in which they occur
             ev_frontend_stall();
@@ -3216,7 +3229,7 @@ bool IDR::rename(Pipeline<UopGroup>::Data uop_group)
             backend_stall_mem_events(resource_vector);
         }
 
-        pmu_backend_events(uop_group.get().uops[0], resource_vector);
+        pmu_backend_events(uop_group.get().uops[0], resource_vector, !frontend);
         check_for_resources = false;
 
         // If we're stalled, restore the original value of the Z-pipe pointer -- it won't toggle
