@@ -242,14 +242,17 @@ bool LSU::run()
     // LF05/LS01 (aligns with sta-execute)
     l2c_refill_schedule(l2c_refill_store_arbitration);
 
+    // Last, after get_barrier_info() has updated which uop is next to commit
+    send_oldest_ldst_state();
+
     return work_to_do();
 }
 
 bool LSU::work_to_do() const
 {
     // Panthera perf: we only want to run the LSU next cycle if there might be something useful to do.
-    // Note that this impact some PMUs (specifically the STALL* counters) - set run_always if accuracy
-    //   of PMU counters is important
+    // The IDR's STALL_BACKEND_* PMUs hold the state send_oldest_ldst_state() last sent, so they do not need run_always.
+    // Per-cycle PMUs (enable_per_cycle_pmu) still do.
     // Everything below here is just deciding whether to return true or false from run()
 
     // First check whether there are any loads ready to execute.
@@ -484,20 +487,81 @@ void LSU::receive_issued_uops()
     }
 }
 
-void LSU::send_pmu_state()
+bool LSU::waits_on_l2_miss(const SLOBEntry& entry)
 {
-    // If L2C reports a load miss, mark all LOB entries matching that cacheline
-    // as having missed the L2C
-    if (pmu_l2_miss_in->can_read()) {
-        auto l2_miss_phys_addr = pmu_l2_miss_in->read();
+    // From the fill itself: an entry's own l2_miss flag is not set for every SOB entry, and it is not cleared when
+    // the entry waits on a later fill (the high half of a split, a second miss)
+    if (entry.wake_code != WakeCode::L1_MISS || !entry.phys_addr())
+        return false;
+    const auto* fill = ofb.find(*entry.phys_addr());
+    return fill && fill->l2_miss;
+}
 
-        for (auto& [_, lob_entry] : lob) {
-            if (lob_entry.uop->phys_addr && l2_miss_phys_addr.same_cache_line(*lob_entry.uop->phys_addr))
-                lob_entry.l2_miss = true;
+void LSU::send_oldest_ldst_state()
+{
+    bool ld_next_to_commit = false;
+    bool oldest_load_atomic = false;
+    bool oldest_load_tlb = false, oldest_load_cache = false, oldest_load_mem = false, oldest_load_ofb_full = false;
+    bool oldest_load_st_wait = false;
+    if (auto oldest_lob = lob.begin(); oldest_lob != lob.end()) {
+        auto& lob_entry = oldest_lob->second;
+        // A load that has committed but is still waiting to be deallocated (deferred_lob_dealloc) is not next to
+        // commit, although its id can still match the GPC's last report
+        if (is_non_speculative(lob_entry) && !deferred_lob_dealloc)
+            ld_next_to_commit = true;
+
+        // State of the oldest load, for PMU event determination at IDR
+        if (ld_next_to_commit && !lob_entry.complete && lob_entry.wake_code) {
+            if (lob_entry.wake_code == WakeCode::TLB_MISS || lob_entry.wake_code == WakeCode::OTB_ACK)
+                oldest_load_tlb = true;
+            else if (lob_entry.wake_code == WakeCode::L1_MISS || lob_entry.wake_code == WakeCode::OFB_FULL) {
+                oldest_load_ofb_full = lob_entry.wake_code == WakeCode::OFB_FULL;
+                if (waits_on_l2_miss(lob_entry))
+                    oldest_load_mem = true;
+                else
+                    oldest_load_cache = true;
+            } else if (lob_entry.wake_code == WakeCode::ST_ADDR || lob_entry.wake_code == WakeCode::ST_DATA
+                       || lob_entry.wake_code == WakeCode::ST_RETIRE)
+                oldest_load_st_wait = true;
         }
 
-        ofb.mark_l2_miss(l2_miss_phys_addr);
+        if (ld_next_to_commit && lob_entry.uop->is_atomic())
+            oldest_load_atomic = true;
     }
+
+    bool st_next_to_commit = false;
+    bool oldest_store_atomic = false;
+    if (auto oldest_sob = sob.begin(); oldest_sob != sob.end()) {
+        auto& sob_entry = oldest_sob->second;
+        auto& uop = oldest_sob->second.uop;
+
+        // Nor is a store that has committed and waits to retire, for example to combine with the next store
+        if (uop && !sob_entry.committed) {
+            if (is_non_speculative(sob_entry))
+                st_next_to_commit = true;
+            if (st_next_to_commit && uop->is_atomic())
+                oldest_store_atomic = true;
+        }
+    }
+
+    // Sent every time the LSU runs, false included, and the IDR holds them while it does not: the LSU does not run
+    // every cycle (unless run_always), but its loads and stores only change when it runs. Sending only the true
+    // values missed the cycles in which every load sleeps on a miss.
+    pmu_oldest_load_tlb_out->put(oldest_load_tlb);
+    pmu_oldest_load_cache_out->put(oldest_load_cache);
+    pmu_oldest_load_mem_out->put(oldest_load_mem);
+    pmu_oldest_load_ofb_full_out->put(oldest_load_ofb_full);
+    pmu_oldest_load_st_wait->put(oldest_load_st_wait);
+    pmu_oldest_ldst_valid_out->put(ld_next_to_commit || st_next_to_commit);
+    pmu_oldest_ldst_atomic_out->put(oldest_load_atomic || oldest_store_atomic);
+}
+
+void LSU::send_pmu_state()
+{
+    // If L2C reports a load miss, mark the fill buffer entry for that cacheline as having missed the L2C, for the
+    // STALL_BACKEND_* PMUs (waits_on_l2_miss)
+    if (pmu_l2_miss_in->can_read())
+        ofb.mark_l2_miss(pmu_l2_miss_in->read());
 
     // For the IDR's back-end stall counts in the sense of Intel's top-down analysis, where any load counts and not
     // only the oldest (CYCLE_ACTIVITY.STALLS_MEM_ANY, STALLS_L1D_MISS, STALLS_L2_MISS):
@@ -510,14 +574,6 @@ void LSU::send_pmu_state()
     // time the LSU runs, and the IDR holds them while it does not: the LOB and SOB only change when it runs.
     auto waits_on_fill = [](const SLOBEntry& e) {
         return e.wake_code == WakeCode::L1_MISS || e.wake_code == WakeCode::OFB_FULL;
-    };
-    // From the fill itself: an entry's own l2_miss flag is not set for every SOB entry, and it is not cleared when
-    // the entry waits on a later fill (the high half of a split, a second miss)
-    auto waits_on_l2_miss = [this](const SLOBEntry& e) {
-        if (e.wake_code != WakeCode::L1_MISS || !e.phys_addr())
-            return false;
-        const auto* fill = ofb.find(*e.phys_addr());
-        return fill && fill->l2_miss;
     };
     bool any_outstanding = false, any_l1_miss = false, any_l2_miss = false;
     for (const auto& [_, lob_entry] : lob) {
@@ -542,54 +598,6 @@ void LSU::send_pmu_state()
     pmu_any_load_outstanding_out->put(any_outstanding);
     pmu_any_load_l1_miss_out->put(any_l1_miss);
     pmu_any_load_l2_miss_out->put(any_l2_miss);
-
-    bool ld_next_to_commit = false;
-    bool oldest_load_atomic = false;
-    if (auto oldest_lob = lob.begin(); oldest_lob != lob.end()) {
-        auto& lob_entry = oldest_lob->second;
-        if (is_non_speculative(lob_entry))
-            ld_next_to_commit = true;
-
-        // Send state of oldest load this cycle for PMU event determination at IDR
-        if (ld_next_to_commit && !lob_entry.complete && lob_entry.wake_code) {
-            if (lob_entry.wake_code == WakeCode::TLB_MISS || lob_entry.wake_code == WakeCode::OTB_ACK)
-                pmu_oldest_load_tlb_out->put(true);
-            else if (lob_entry.wake_code == WakeCode::L1_MISS || lob_entry.wake_code == WakeCode::OFB_FULL) {
-                if (lob_entry.wake_code == WakeCode::OFB_FULL)
-                    pmu_oldest_load_ofb_full_out->put(true);
-
-                if (lob_entry.l2_miss)
-                    pmu_oldest_load_mem_out->put(true);
-                else
-                    pmu_oldest_load_cache_out->put(true);
-            } else if (lob_entry.wake_code == WakeCode::ST_ADDR || lob_entry.wake_code == WakeCode::ST_DATA
-                       || lob_entry.wake_code == WakeCode::ST_RETIRE)
-                pmu_oldest_load_st_wait->put(true);
-        }
-
-        if (ld_next_to_commit && lob_entry.uop->is_atomic())
-            oldest_load_atomic = true;
-    }
-
-    bool st_next_to_commit = false;
-    bool oldest_store_atomic = false;
-    if (auto oldest_sob = sob.begin(); oldest_sob != sob.end()) {
-        auto& sob_entry = oldest_sob->second;
-        auto& uop = oldest_sob->second.uop;
-
-        if (uop) {
-            if (is_non_speculative(sob_entry))
-                st_next_to_commit = true;
-            if (st_next_to_commit && uop->is_atomic())
-                oldest_store_atomic = true;
-        }
-    }
-
-    if (ld_next_to_commit || st_next_to_commit)
-        pmu_oldest_ldst_valid_out->put(true);
-
-    if (oldest_load_atomic || oldest_store_atomic)
-        pmu_oldest_ldst_atomic_out->put(true);
 
     if (enable_per_cycle_pmu) {
         for (const auto& [_, lob_entry] : lob) {
@@ -3688,9 +3696,6 @@ LSU::SleepReason LSU::l1d_cache_miss(Entry& e, bool spec_lookup)
                 ofb_entry.try_to_fill();
         }
 
-        // STALL_BACKEND_* pmus - Record the L2 hit/miss status (to collect stall cycles in the correct PMU)
-        e.l2_miss = ofb_entry.l2_miss;
-
         return {WakeCode::L1_MISS};
     }
 
@@ -3768,9 +3773,6 @@ bool LSU::l1d_cache_write_miss(const StoreRetirementOps& req, const StoreRetirem
     if (auto* ofbe = ofb.find(phys_addr); ofbe) {
         auto& ofb_entry = *ofbe;
         ofb_entry.demand_hit();
-
-        // STALL_BACKEND_* pmus - Record the L2 hit/miss status (to collect stall cycles in the correct PMU)
-        e.l2_miss = ofb_entry.l2_miss;
         return false;
     }
 

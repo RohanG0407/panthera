@@ -593,6 +593,15 @@ private:
     bool any_load_l2_miss{false};
     bool any_load_outstanding{false};
     bool uop_issued{false};
+    // The state of the oldest load or store, from the LSU. It sends it only when it runs, and its loads and stores
+    // do not change while it does not, so the values hold until the next update.
+    bool oldest_load_tlb_miss{false};
+    bool oldest_load_cache_miss{false};
+    bool oldest_load_ofb_full{false};
+    bool oldest_load_mem_miss{false};
+    bool oldest_ldst_valid{false};
+    bool oldest_ldst_atomic{false};
+    bool oldest_load_st_wait{false};
 
     uint64_t spec_rf_table[util::enum_max_numeric_size<archx::LReg>()]{0};
     Credit committed_rf_table[util::enum_max_numeric_size<archx::LReg>()];
@@ -671,7 +680,7 @@ private:
 
     void check_self_sync(UopGroup& uop_row) const;
     bool update_swob(UopGroup& uop_group);
-    void pmu_backend_events(Txn txn, const ResourceVector& resource);
+    void pmu_backend_events(Txn txn, const ResourceVector& resource, bool backend_stall);
     void backend_stall_mem_events(const ResourceVector& resource);
     void pmu_events();
 

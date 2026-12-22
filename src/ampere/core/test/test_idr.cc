@@ -831,6 +831,49 @@ TEST_F(IDRBackendStallMemTest, CountsOnlyExecutionStalls)
     EXPECT_EQ(count("top.idr.backend_stall_l1d_miss"), 0u);
 }
 
+// The LSU sends the state of the oldest load or store only when it runs, so the IDR holds its last report. Here it
+// reports in the first cycle, long before the stall, that the oldest op is a load or store, and the stall counts as
+// memory bound.
+TEST_F(IDRTest, BackendStallPmusHoldTheLastLsuReport)
+{
+    // With one LOB entry, the second load waits for the first one's credit to come back. The loads are in different
+    // uop quads, as in WillAwaitCreditReturnToDispatchSecondLoad.
+    set("top.idr.lob.size", 1);
+    get_environment()->event_stream.reset(new EventStreamDummy(event_announcer));
+    get_environment()->event_stream->enable();
+
+    std::uint64_t membound = 0;
+    EXPECT_CALL(*event_announcer, post_event(_, _)).WillRepeatedly(Return());
+    EXPECT_CALL(*event_announcer, add_uint_data(_, _, _, _)).WillRepeatedly(Return());
+    EXPECT_CALL(*event_announcer, add_string_data(_, _, _, _)).WillRepeatedly(Return());
+    EXPECT_CALL(*event_announcer, add_int_data(_, _, _, _, _))
+        .WillRepeatedly([&](const std::string& event_name, int, const std::string&, std::int64_t value, std::uint64_t) {
+            if (event_name == "top.idr.pmu" && value == static_cast<std::int64_t>(archx::PMU::STALL_BACKEND_MEMBOUND))
+                ++membound;
+        });
+
+    // The LSU runs, and reports, only in the first cycle
+    bool lsu_reports = true;
+    Top top("top");
+    EXPECT_CALL(top.pmu_ldst_valid_in_mock, can_read()).WillRepeatedly([&] { return lsu_reports; });
+    EXPECT_CALL(top.pmu_ldst_valid_in_mock, read()).WillRepeatedly(Return(true));
+
+    top.ig.set_max_instructions(8);
+    for (std::uint64_t pc : {0x1040, 0x1050}) {
+        top.ig.add_instruction(0x38604800, ProgramCounter{pc});
+        for (std::uint64_t i = 1; i < 4; i++)
+            top.ig.add_instruction(archx::nop_opcode, ProgramCounter{pc + 4 * i});
+    }
+    tick();
+    lsu_reports = false;
+    tick(7);
+
+    auto stalls = dynamic_cast<EventStreamDummy*>(get_environment()->event_stream.get())
+                      ->get_event_count("top.idr.backend_stall");
+    EXPECT_GT(stalls, 0u);
+    EXPECT_GE(membound, stalls);
+}
+
 TEST_F(IDRTest, UopDecoderAlignment_5Singles)
 {
     Top top("top");

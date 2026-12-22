@@ -477,7 +477,6 @@ private:
         bool split{false};
         bool split_4k{false};
         bool split_lo_complete{false};
-        bool l2_miss{false}; // this entry was valid when the L2C informed us that it saw an L2C miss for its cacheline
         bool l2_prefetched{false};
         bool suppress_cancel{false};
         std::optional<WakeCode> wake_code;
@@ -987,6 +986,8 @@ private:
     void fill_out_sob_entry(SOBEntry& sob_entry);
     void fill_out_sob_entry_and_wake_dependents(SOBEntry& sob_entry);
     void send_pmu_state();
+    void send_oldest_ldst_state();
+    bool waits_on_l2_miss(const SLOBEntry& entry);
     void get_barrier_info();
     bool sob_has_older_barrier(const LOBEntry& lob_entry) const;
 
