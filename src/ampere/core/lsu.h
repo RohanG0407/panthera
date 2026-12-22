@@ -159,6 +159,12 @@ public:
                                                "loads use perfect SFP to determine behavior and only block if potential"
                                                "dependent store is not ready (known and addr complete)",
                                                false};
+    Param<bool> oracle_acquire_waits_on_release{
+        "oracle_acquire_waits_on_release",
+        "with enable_oracle_store_forwarding, a load-acquire waits for an older store-release whose address is "
+        "unknown, whatever the addresses. false, on a core with acquire_can_skip, makes the acquire skip the release "
+        "as it does when the predictor says skip",
+        true};
 
     Param<bool> enable_partial_data_fwd{
         "enable_partial_data_fwd",
@@ -589,6 +595,13 @@ private:
 
         bool is_ready() const { return !complete && !executing && !wake_code && !recycle; }
         bool can_forward() const { return !uop->is_sw_prefetch(); }
+        void skip_unknown_store(uint64_t store_alloc_id)
+        {
+            skipped_unknown_store = true;
+            skipped_unknown_store_this_pass = true;
+            skipped_store_id = store_alloc_id;
+            oldest_skipped_store = store_alloc_id;
+        }
 
         explicit LOBEntry(Uop u) : SLOBEntry(u) {}
     };
@@ -709,6 +722,7 @@ private:
             bool partial_data_match{false};
             bool forward_from_4k_split{false};
             bool true_match{false}; // magic knowledge for event reporting only
+            bool oracle_skips_release{false};
             uint64_t covered_bytes{0};
 
             explicit Match(uint64_t alloc_id, bool stack_source) : alloc_id(alloc_id), stack_source(stack_source) {}
