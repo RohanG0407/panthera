@@ -1416,6 +1416,9 @@ void IXU::issue_uop(const Uop& uop)
         }
     }
 
+    // A canceled uop has returned above without executing
+    uop_issued_this_cycle = true;
+
     if (uop->is_lsu()) {
         // Send the uop to the LSU
         auto mempipe = mem_pipe(pipe_type, uop->sch.partition);
@@ -2051,6 +2054,9 @@ void IXU::schedule()
 
     pmu_stall_xu_busy->put(no_issue_xu_busy);
     pmu_stall_ilock->put(no_issue_ilock);
+    if (uop_issued_this_cycle)
+        pmu_uop_issued->put(true);
+    uop_issued_this_cycle = false;
 
     clean_zpipe_reservation();
     // after issuing this cycle...

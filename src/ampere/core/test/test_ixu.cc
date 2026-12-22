@@ -265,6 +265,7 @@ public:
         ixu.flush_port.bind(ixu_flush);
         ixu.pmu_stall_xu_busy.bind(pmu_stall_xu_busy_mock);
         ixu.pmu_stall_ilock.bind(pmu_stall_ilock_mock);
+        ixu.pmu_uop_issued.bind(pmu_uop_issued_mock);
         ixu.commit_port.bind(commit_port);
         ixu.credit_return.bind(credit_port);
         ixu.load_cancel_in.bind(load_cancel_mock);
@@ -284,6 +285,7 @@ public:
     NiceMock<MockFlushReader> ixu_flush;
     NiceMock<MockPutter<std::vector<bool>>> pmu_stall_xu_busy_mock;
     NiceMock<MockPutter<std::vector<bool>>> pmu_stall_ilock_mock;
+    NiceMock<MockPutter<bool>> pmu_uop_issued_mock;
     UopConsumer commit_port;
     CreditReleaser credit_port;
     NiceMock<MockTaker<core::Uop>> load_cancel_mock;

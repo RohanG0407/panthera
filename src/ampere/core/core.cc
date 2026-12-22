@@ -45,7 +45,9 @@ void Core::construct()
 
     // The front end fetches nothing more once the core has stopped measuring: in a multi-core system the
     // others may still be running, and this core's trace ends soon after its window
-    auto fetch_stopped = [this] { return gpc.stopped_measuring(); };
+    auto fetch_stopped = [this] {
+        return gpc.stopped_measuring();
+    };
     if (perfect_frontend) {
         pfe = std::make_unique<PerfectFE>("pfe");
         pfe->fetch_stopped = fetch_stopped;
@@ -187,6 +189,7 @@ void Core::construct()
     // signals for STALL_BACKEND_ILOCK and STALL_BACKEND_BUSY pmus
     connect(ixu->pmu_stall_xu_busy, idr.pmu_sched_stall_xu_busy).name("pmu_sched_to_idr_xu_busy");
     connect(ixu->pmu_stall_ilock, idr.pmu_sched_stall_ilock).name("pmu_sched_to_idr_ilock");
+    connect(ixu->pmu_uop_issued, {&idr.pmu_uop_issued}).name("ixu_to_idr_pmu_uop_issued");
 
     // IXU to XU and LSU connections and writebacks
 
@@ -272,6 +275,10 @@ void Core::construct()
     connect(lsu.pmu_oldest_ldst_valid_out, {&idr.pmu_oldest_ldst_valid}).name("lsu_to_idr_pmu_oldest_ldst_valid");
     connect(lsu.pmu_oldest_ldst_atomic_out, {&idr.pmu_oldest_ldst_atomic}).name("lsu_to_idr_pmu_oldest_ldst_atomic");
     connect(lsu.pmu_oldest_load_st_wait, {&idr.pmu_oldest_load_st_wait}).name("lsu_to_idr_pmu_oldest_load_st_wait");
+    connect(lsu.pmu_any_load_l1_miss_out, {&idr.pmu_any_load_l1_miss}).name("lsu_to_idr_pmu_any_load_l1_miss");
+    connect(lsu.pmu_any_load_l2_miss_out, {&idr.pmu_any_load_l2_miss}).name("lsu_to_idr_pmu_any_load_l2_miss");
+    connect(lsu.pmu_any_load_outstanding_out, {&idr.pmu_any_load_outstanding})
+        .name("lsu_to_idr_pmu_any_load_outstanding");
     connect(l2c.l2_no_pending_stores_out, lsu.l2_no_pending_stores_in).name("l2_to_lsu_no_pending_stores");
     // Bandwidth 2 to cover rare cases where we deallocate and receive a barrier in the same cycle
     connect(lsu.lsu_has_barrier_out, l2c.lsu_has_barrier_in).name("lsu_to_l2_barrier").bandwidth(2);

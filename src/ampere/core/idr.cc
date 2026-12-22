@@ -427,6 +427,15 @@ void IDR::pmu_events()
     else
         pmu_stall_ilock.clear();
 
+    // For backend_stall_mem_events, every cycle so that no update from the LSU is missed
+    if (pmu_any_load_l1_miss->can_read())
+        any_load_l1_miss = pmu_any_load_l1_miss->read();
+    if (pmu_any_load_l2_miss->can_read())
+        any_load_l2_miss = pmu_any_load_l2_miss->read();
+    if (pmu_any_load_outstanding->can_read())
+        any_load_outstanding = pmu_any_load_outstanding->read();
+    uop_issued = pmu_uop_issued->can_read() && pmu_uop_issued->read();
+
     auto rename_group = idr_pipe[idr_pipe.size() - 1];
     bool rename_empty = !rename_group.initialized();
 
@@ -2048,6 +2057,20 @@ std::string IDR::lanes_str(const UopGroup& uops) const
     return decode_lane_str;
 }
 
+void IDR::backend_stall_mem_events(const ResourceVector& resource)
+{
+    if (uop_issued)
+        return;
+    ev_backend_stall_no_exec();
+    const bool sob_full = !resource[buffer_resource_id(BufferResource::SOB)];
+    if (any_load_outstanding || sob_full)
+        ev_backend_stall_mem();
+    if (any_load_l1_miss)
+        ev_backend_stall_l1d_miss();
+    if (any_load_l2_miss)
+        ev_backend_stall_l2_miss();
+}
+
 void IDR::pmu_backend_events(Txn txn, const ResourceVector& resource)
 {
     if (pmu_oldest_load_mem_miss->can_read() && pmu_oldest_load_mem_miss->read())
@@ -3190,6 +3213,7 @@ bool IDR::rename(Pipeline<UopGroup>::Data uop_group)
             // ev_backend_stall is: STALL_BACKEND - IDR_STALL_DRAIN
             // STALL_BACKEND is computed in rollup_formula.py as ev_backend_stall + IDR_STALL_DRAIN
             ev_backend_stall(uop_group.get().uops[0], stall_cause_data(stall_cause(resource_vector)));
+            backend_stall_mem_events(resource_vector);
         }
 
         pmu_backend_events(uop_group.get().uops[0], resource_vector);

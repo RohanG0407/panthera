@@ -499,6 +499,50 @@ void LSU::send_pmu_state()
         ofb.mark_l2_miss(l2_miss_phys_addr);
     }
 
+    // For the IDR's back-end stall counts in the sense of Intel's top-down analysis, where any load counts and not
+    // only the oldest (CYCLE_ACTIVITY.STALLS_MEM_ANY, STALLS_L1D_MISS, STALLS_L2_MISS):
+    // - outstanding: some load has issued to the LSU and not completed;
+    // - l1_miss: some load waits on an L1D fill or a fill buffer;
+    // - l2_miss: some load waits on an L1D fill that missed the L2, as the fill buffer entry it waits on records.
+    // A load is a LOB entry, or in the SOB the load part of a store (an atomic, a tag check or a required store
+    // prefetch) waiting on a fill, or an atomic executed in the L2 waiting for its result. The L2 does not report
+    // whether such an atomic missed, so it counts as an L1D miss but never as an L2 miss. The values go out every
+    // time the LSU runs, and the IDR holds them while it does not: the LOB and SOB only change when it runs.
+    auto waits_on_fill = [](const SLOBEntry& e) {
+        return e.wake_code == WakeCode::L1_MISS || e.wake_code == WakeCode::OFB_FULL;
+    };
+    // From the fill itself: an entry's own l2_miss flag is not set for every SOB entry, and it is not cleared when
+    // the entry waits on a later fill (the high half of a split, a second miss)
+    auto waits_on_l2_miss = [this](const SLOBEntry& e) {
+        if (e.wake_code != WakeCode::L1_MISS || !e.phys_addr())
+            return false;
+        const auto* fill = ofb.find(*e.phys_addr());
+        return fill && fill->l2_miss;
+    };
+    bool any_outstanding = false, any_l1_miss = false, any_l2_miss = false;
+    for (const auto& [_, lob_entry] : lob) {
+        if (lob_entry.complete)
+            continue;
+        any_outstanding = true;
+        if (waits_on_fill(lob_entry)) {
+            any_l1_miss = true;
+            any_l2_miss = any_l2_miss || waits_on_l2_miss(lob_entry);
+        }
+    }
+    for (const auto& [_, sob_entry] : sob) {
+        if (!sob_entry.uop)
+            continue;
+        if (waits_on_fill(sob_entry)) {
+            any_outstanding = any_l1_miss = true;
+            any_l2_miss = any_l2_miss || waits_on_l2_miss(sob_entry);
+        } else if (sob_entry.uop->is_atomic_load() && sob_entry.exclusive_retired && !sob_entry.exclusive_second_pass) {
+            any_outstanding = any_l1_miss = true;
+        }
+    }
+    pmu_any_load_outstanding_out->put(any_outstanding);
+    pmu_any_load_l1_miss_out->put(any_l1_miss);
+    pmu_any_load_l2_miss_out->put(any_l2_miss);
+
     bool ld_next_to_commit = false;
     bool oldest_load_atomic = false;
     if (auto oldest_lob = lob.begin(); oldest_lob != lob.end()) {

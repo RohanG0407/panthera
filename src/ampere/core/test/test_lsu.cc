@@ -75,6 +75,9 @@ public:
         lsu.pmu_oldest_ldst_valid_out.bind(pmu_ldst_valid_out_mock);
         lsu.pmu_oldest_ldst_atomic_out.bind(pmu_ldst_atomic_out_mock);
         lsu.pmu_oldest_load_st_wait.bind(pmu_load_st_wait_out_mock);
+        lsu.pmu_any_load_l1_miss_out.bind(pmu_any_load_l1_miss_out_mock);
+        lsu.pmu_any_load_l2_miss_out.bind(pmu_any_load_l2_miss_out_mock);
+        lsu.pmu_any_load_outstanding_out.bind(pmu_any_load_outstanding_out_mock);
         lsu.l2_no_pending_stores_in.bind(l2_barrier_in_mock);
         lsu.l2_barrier_in.bind(l2_barrier_in_mock);
         lsu.l2_store_release_in.bind(l2_barrier_in_mock);
@@ -119,6 +122,9 @@ public:
     NiceMock<MockPMUWriter> pmu_ldst_atomic_out_mock;
     NiceMock<MockPMUWriter> pmu_mem_out_mock;
     NiceMock<MockPMUWriter> pmu_load_st_wait_out_mock;
+    NiceMock<MockPMUWriter> pmu_any_load_l1_miss_out_mock;
+    NiceMock<MockPMUWriter> pmu_any_load_l2_miss_out_mock;
+    NiceMock<MockPMUWriter> pmu_any_load_outstanding_out_mock;
     NiceMock<MockTaker<bool>> l2_barrier_in_mock;
     NiceMock<MockTaker<uint64_t>> barrier_next_to_commit_mock;
     NiceMock<MockReader<PhysAddr>> l2_miss_in_mock;
@@ -411,6 +417,15 @@ TEST_F(LSUTest, testRunValidLoadUops)
         get_environment()->parameters.dump_parameters(std::cerr);
         AMPERE_MODULE_THROW("Not all parameters were matched. Giving up.");
     }
+
+    // While they wait, the loads are outstanding and then wait on an L1D fill, and the LSU reports false whenever it
+    // runs with neither; the L2 never reports a miss here
+    EXPECT_CALL(top.pmu_any_load_outstanding_out_mock, put(true)).Times(AtLeast(1));
+    EXPECT_CALL(top.pmu_any_load_outstanding_out_mock, put(false)).Times(AtLeast(1));
+    EXPECT_CALL(top.pmu_any_load_l1_miss_out_mock, put(true)).Times(AtLeast(1));
+    EXPECT_CALL(top.pmu_any_load_l1_miss_out_mock, put(false)).Times(AtLeast(1));
+    EXPECT_CALL(top.pmu_any_load_l2_miss_out_mock, put(true)).Times(0);
+    EXPECT_CALL(top.pmu_any_load_l2_miss_out_mock, put(false)).Times(AtLeast(1));
 
     auto virt_addr = VirtAddr{0xdededede};
     auto phys_addr = PhysAddr{0xdededede};
