@@ -140,8 +140,6 @@ public:
 
     virtual bool instruction_exec(const Instruction& instruction, const ProgramCounter next_pc)
     {
-        static uint64_t instruction_count = 0;
-
         instruction_count++;
 
         if (instruction.pa) {
@@ -238,6 +236,7 @@ private:
     Cache<PhysAddr>* dcache = nullptr;
     Cache<PhysAddr>* icache = nullptr;
     StateAccessor* stateaccessor = nullptr;
+    uint64_t instruction_count{0};
 };
 
 } // namespace tracer

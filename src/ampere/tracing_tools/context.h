@@ -7,6 +7,7 @@
 #define AMPERE_TRACING_CONTEXT_H
 
 #include <assert.h>
+#include <functional>
 #include <optional>
 #include <stdint.h>
 
@@ -35,8 +36,8 @@ enum ContextUpdateType {
     ASYNC_EXC,  /* This update is due to a non-synchronous exception (IRQ, FIQ,
                    SError) */
 };
-typedef void (*context_update_cb)(uint64_t el, uint64_t pid, ContextUpdateType update_type);
-typedef void (*sysreg_cb)(SysReg sysreg, uint64_t value);
+using context_update_cb = std::function<void(uint64_t el, uint64_t pid, ContextUpdateType update_type)>;
+using sysreg_cb = std::function<void(SysReg sysreg, uint64_t value)>;
 
 /* Track the current PID and EL */
 class Context
@@ -58,7 +59,7 @@ public:
           current_pid(initial_pid),
           plugin_id(id),
           reset_callback(reset_callback),
-          update_callback(update_callback),
+          update_callback(std::move(update_callback)),
           msr_callback(nullptr),
           mrs_callback(nullptr)
     {

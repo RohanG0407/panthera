@@ -81,8 +81,8 @@ inline bool Context::is_synchronous_exception(uint64_t pc)
 
 void Context::set_sysreg_callbacks(sysreg_cb new_msr_callback, sysreg_cb new_mrs_callback)
 {
-    msr_callback = new_msr_callback;
-    mrs_callback = new_mrs_callback;
+    msr_callback = std::move(new_msr_callback);
+    mrs_callback = std::move(new_mrs_callback);
 
     // Note: code elsewhere relies upon qemu_plugin_reset being called here
     // (to add or drop the memory callbacks when tracing starts or stops). Do

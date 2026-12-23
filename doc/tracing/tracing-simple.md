@@ -68,32 +68,45 @@ processes in this process tree exit.
 
 ### Guests with more than one vCPU
 
-An instruction stream describes one core, so on a guest started with more
-than one vCPU (`-smp 4`, for example) the plugin traces a single vCPU, chosen
-with `trace-vcpu=N` (vCPU 0 by default):
+An instruction stream describes one core. On a guest started with more than
+one vCPU (`-smp 4`, for example), the plugin can trace a single vCPU or
+several (or all) vCPUs simultaneously, chosen with `trace-vcpu=SPEC` or
+`trace-vcpus=SPEC` (vCPU 0 by default):
 
-* Only vCPU N's instructions are counted, checked against instruction and PC
-  triggers, and recorded. PID and EL tracking follows the thread running on
-  vCPU N, so `profile-pid=` and `profile-comm=` count a thread's instructions
-  only while it runs there. Other vCPUs' instructions never appear in the
-  stream.
+* `trace-vcpu=N` traces vCPU N alone, keeping the single-vCPU output naming
+  (`<trace-filename-base>_<idx>.{is,ms,bs}.xz`).
+* `trace-vcpus=all` (or `trace-vcpu=all`) traces every vCPU simultaneously,
+  and a list/range such as `trace-vcpus=0:1`, `trace-vcpus=0-3`, or
+  `trace-vcpus=0:2-4:7` traces a subset. (QEMU splits `-plugin` arguments on
+  commas, so use `:` or `+` as separators, or escape commas as `,,`.) When
+  more than one vCPU is traced, each vCPU writes its own non-colliding files
+  named `<trace-filename-base>_vcpu<N>_<idx>.{is,ms,bs}.xz`, and QEMU exits
+  once all traced vCPUs have completed `max-traces` traces.
+* Each traced vCPU tracks its own instruction counts, instruction and PC
+  triggers, PID and EL, and streams independently. `profile-pid=` and
+  `profile-comm=` count a thread's instructions on whichever traced vCPU it
+  runs on. Untraced vCPUs' instructions never appear in any stream.
 * Kernel task events (fork, exec and exit, through perf semihosting) are
   handled from every vCPU, so `profile-comm=` and `profile-children=` follow
   processes and threads wherever they are created.
 * Trace markers (`hlt #0x38ce` semihosting calls and `hint #0x55`) mark a
   point in the workload rather than in one core's instructions, so they are
-  honored from every vCPU. One executed by another vCPU takes effect just
-  before vCPU N's next instruction, and the log names the vCPU it came from.
-* Other vCPUs change memory that vCPU N reads, including translation tables.
-  The plugin records their writes (stores, atomics and `DC ZVA`) as memory
-  events right before vCPU N's next recorded instruction, wherever the stream
-  already describes that memory, so translations and memory values in the
-  stream stay consistent with what vCPU N saw.
+  honored from every vCPU and apply to every traced vCPU. One executed by
+  another vCPU takes effect just before each other traced vCPU's next
+  instruction, and the log names the vCPU it came from.
+* Other vCPUs (whether traced or untraced) change memory that a traced vCPU
+  reads, including translation tables. The plugin freezes each traced vCPU's
+  pending instruction memory and PTEs independently before any other vCPU
+  runs, and records other vCPUs' writes (stores, atomics and `DC ZVA`) as
+  memory events right before each traced vCPU's next recorded instruction,
+  wherever that stream already describes that memory, so translations and
+  memory values in every stream stay consistent with what that vCPU saw.
 * The TLB invalidations other vCPUs broadcast (the Inner and Outer Shareable
-  `TLBI` forms) invalidate vCPU N's translations too. The plugin records each
-  as a TLB invalidation event at the same point, so a model that applies them
-  does not keep translations that vCPU N no longer had.
-* `trace-elf=true` is rejected: an ELF re-executes only the traced vCPU's
+  `TLBI` forms) invalidate every other traced vCPU's translations too. The
+  plugin records each as a TLB invalidation event at the same point in every
+  other actively tracing vCPU's stream, so a model that applies them does not
+  keep translations that vCPU no longer had.
+* `trace-elf=true` is rejected: an ELF re-executes only a single vCPU's
   instructions, so the memory other vCPUs write would make it diverge.
 
 Run multi-vCPU guests with `-icount`. With it, QEMU does not use multi-threaded
@@ -101,22 +114,21 @@ TCG: it runs all vCPUs on one host thread, taking turns, so the plugin sees one
 vCPU at a time and its register and memory accessors act on the vCPU that
 executes. The guest clock follows the instruction count of all vCPUs together.
 The plugin stops with an error if it sees vCPUs on more than one host thread.
-QEMU still emulates the other vCPUs on that thread, with the plugin's
-callbacks and with `-singlestep`, so every instruction of vCPU N costs more
-host time than on a single-vCPU guest, and instruction triggers on vCPU N take
-longer to fire when it is often idle.
+Tracing multiple vCPUs in a single `-icount` run avoids repeating the guest
+emulation once per vCPU.
 
 Pass `instrument-all=true` as well. By default the plugin instruments only the
 instructions it needs, and it has QEMU redo every translation after each
 `ERET`, exception entry, syscall, counter read and `CONTEXTIDR_EL1` or
-`VBAR_ELx` write of vCPU N, and whenever tracing starts or stops. Each of those
-flushes ends the running vCPU's turn, so vCPU N gets less of the host thread
-than the other vCPUs, and the guest does different work than it would
-untraced. On a server workload, for example, vCPU N's threads then batch more
-requests and spend a smaller share of their instructions in the kernel. With
-`instrument-all=true` the plugin instruments every instruction from the start
-and never flushes for these events, so the guest runs as it would without the
-plugin. Emulation before the trace starts is slower.
+`VBAR_ELx` write of a traced vCPU, and whenever tracing starts or stops. Each
+of those flushes ends the running vCPU's turn, so traced vCPUs get less of the
+host thread than untraced vCPUs, and the guest does different work than it
+would untraced. On a server workload, for example, traced vCPUs' threads then
+batch more requests and spend a smaller share of their instructions in the
+kernel. With `instrument-all=true` the plugin instruments every instruction
+from the start and never flushes for these events, so the guest runs as it
+would without the plugin, and simultaneous multi-vCPU traces match separate
+single-vCPU runs. Emulation before the trace starts is slower.
 
 There are several other methods for causing tracing to stop/start, which are
 covered below, or by passing "-h" as an argument to the plugin:
@@ -169,17 +181,23 @@ General options:
         changes what the guest does. With it the guest runs as it
         would without the plugin, at the cost of slower emulation
         before the trace starts. (default: false)
-  trace-vcpu=N
-        On a guest with more than one vCPU, trace vCPU N (numbered
-        from 0) and no other. Instruction counts, instruction and PC
-        triggers, PID and EL tracking, and recording all follow that
-        vCPU alone. Kernel task events from every vCPU still update
-        the profiled PIDs, and trace markers (`hlt #0x38ce` and
-        `hint #0x55`) executed by another vCPU take effect just
-        before vCPU N's next instruction. Memory written by other
-        vCPUs, and the TLB invalidations they broadcast, are
-        recorded where vCPU N can first observe them. See
-        "Guests with more than one vCPU" above. (default: 0)
+  trace-vcpu=SPEC
+  trace-vcpus=SPEC
+        On a guest with more than one vCPU, choose which vCPU(s) to trace
+        (numbered from 0). SPEC is either a single vCPU number N, "all"
+        (every vCPU), or a list of vCPU numbers and inclusive ranges LO-HI
+        separated by ":", "+", or "," (e.g. "0:1", "0-3", "0:2-4:7"; note
+        that QEMU splits -plugin arguments on ",", so prefer ":" or "+" or
+        escape commas as ",,"). Each traced vCPU tracks its own instruction
+        counts, triggers, PID and EL, and writes its own stream(s). When
+        tracing more than one vCPU, files are named
+        "<trace-filename-base>_vcpu<N>_<idx>.{is,ms,bs}.xz" and QEMU exits
+        once all traced vCPUs have captured max-traces traces. Kernel task
+        events from every vCPU still update the profiled PIDs, and trace
+        markers (`hlt #0x38ce` and `hint #0x55`) apply to all traced vCPUs.
+        Memory written by other vCPUs, and the TLB invalidations they
+        broadcast, are recorded per traced vCPU where it can first observe
+        them. See "Guests with more than one vCPU" above. (default: 0)
   offline-warmup-instructions=INSTRS
         Number of instructions worth of data to capture after start
         trigger before online warmup instructions. Setting this
