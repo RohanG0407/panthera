@@ -30,6 +30,7 @@ nav:
   - 'Tracing':
     - tracing/tracing-simple.md
     - tracing/tracing-simpoints.md
+    - tracing/kvm-tcg-handoff.md
   - 'Design':
     - design/floorplans.md
     - design/furiosa.md

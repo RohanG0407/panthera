@@ -21,15 +21,21 @@ in {
     # is used for the "src"
     version = "8.0.0";
 
-    # Omit all patches since they're for a newer version (9.1.3) and
-    # do not apply cleanly
-    patches = [];
+    # Omit upstream nixpkgs patches (for 9.1.3) and apply Panthera's
+    # KVM/non-icount -> TCG icount snapshot handoff patches for 8.0.0.
+    patches = [
+      ./patches/0001-icount-initialize-timers-state-when-loading-non-icou.patch
+      ./patches/0002-target-arm-support-loading-AArch64-KVM-CPU-snapshots.patch
+      ./patches/0003-hw-intc-arm_gicv3-sync-SGI-edge-config-and-CPU-IRQ-l.patch
+    ];
 
     configureFlags = old.configureFlags ++ [
       "--target-list=aarch64-softmmu,aarch64-linux-user"
       "--enable-slirp"
       "--enable-plugins"
       "--disable-docs"
+    ] ++ pkgs.stable.lib.optionals pkgs.stable.stdenv.isLinux [
+      "--enable-kvm"
     ];
   });
 }
