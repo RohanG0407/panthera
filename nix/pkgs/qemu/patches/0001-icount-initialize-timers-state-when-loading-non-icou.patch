@@ -1,0 +1,151 @@
+From d1cca75ba7ce921cf37c3559c9bc5d77bb39205f Mon Sep 17 00:00:00 2001
+From: Panthera <panthera@local>
+Date: Wed, 23 Dec 2026 11:25:03 -0600
+Subject: [PATCH 1/3] icount: initialize timers state when loading non-icount
+ snapshot
+
+When a snapshot saved without -icount (such as under KVM or non-icount
+MTTCG) is restored into a QEMU running with -icount, the timer/icount
+vmstate subsection is absent. Previously this left qemu_icount_bias at 0
+and vm_clock_warp_start uninitialized (0 instead of -1 in fixed-shift
+mode), causing QEMU_CLOCK_VIRTUAL to jump backwards to 0 while guest
+timers remained scheduled at the saved cpu_clock_offset.
+
+Seed qemu_icount_bias from cpu_clock_offset, reset qemu_icount to 0,
+disarm vm_clock_warp_start (-1), and re-arm internal icount timers when
+the timer/icount subsection was not present in the incoming stream.
+Normal icount->icount and non-icount->non-icount migrations are
+unaffected.
+---
+ softmmu/cpu-timers.c | 76 ++++++++++++++++++++++++++++++++++++++++++++
+ softmmu/icount.c     |  2 +-
+ 2 files changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/softmmu/cpu-timers.c b/softmmu/cpu-timers.c
+index 117408cb8..45e159be1 100644
+--- a/softmmu/cpu-timers.c
++++ b/softmmu/cpu-timers.c
+@@ -157,6 +157,78 @@ static bool icount_shift_state_needed(void *opaque)
+     return icount_enabled() == 2;
+ }
+ 
++static bool icount_vmstate_loaded;
++static bool icount_warp_vmstate_loaded;
++
++static int timers_pre_load(void *opaque)
++{
++    icount_vmstate_loaded = false;
++    icount_warp_vmstate_loaded = false;
++    return 0;
++}
++
++static int icount_warp_timer_post_load(void *opaque, int version_id)
++{
++    icount_warp_vmstate_loaded = true;
++    return 0;
++}
++
++static int icount_timers_post_load(void *opaque, int version_id)
++{
++    icount_vmstate_loaded = true;
++    return 0;
++}
++
++static int timers_post_load(void *opaque, int version_id)
++{
++    TimersState *s = opaque;
++
++    if (!icount_enabled()) {
++        return 0;
++    }
++
++    if (!icount_vmstate_loaded) {
++        /*
++         * Incoming snapshot was saved without -icount (e.g., under KVM or
++         * non-icount TCG/MTTCG). Seed the icount virtual clock from the
++         * saved cpu_clock_offset so QEMU_CLOCK_VIRTUAL continues seamlessly
++         * without jumping backwards to zero.
++         */
++        seqlock_write_lock(&s->vm_clock_seqlock, &s->vm_clock_lock);
++        qatomic_set_i64(&s->qemu_icount, 0);
++        qatomic_set_i64(&s->qemu_icount_bias, s->cpu_clock_offset);
++        s->vm_clock_warp_start = -1;
++        s->last_delta = 0;
++        seqlock_write_unlock(&s->vm_clock_seqlock, &s->vm_clock_lock);
++
++        if (s->icount_warp_timer) {
++            timer_del(s->icount_warp_timer);
++        }
++        if (s->icount_rt_timer) {
++            timer_mod(s->icount_rt_timer,
++                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL_RT) + 1000);
++        }
++        if (s->icount_vm_timer) {
++            timer_mod(s->icount_vm_timer,
++                      s->cpu_clock_offset + NANOSECONDS_PER_SECOND / 10);
++        }
++    } else if (!icount_warp_vmstate_loaded) {
++        /*
++         * Incoming icount snapshot had sleep=off (no warp_timer subsection),
++         * while target has sleep=on. Ensure warp state is disarmed.
++         */
++        seqlock_write_lock(&s->vm_clock_seqlock, &s->vm_clock_lock);
++        s->vm_clock_warp_start = -1;
++        seqlock_write_unlock(&s->vm_clock_seqlock, &s->vm_clock_lock);
++
++        if (s->icount_warp_timer) {
++            timer_del(s->icount_warp_timer);
++        }
++    }
++
++    return 0;
++}
++
+ /*
+  * Subsection for warp timer migration is optional, because may not be created
+  */
+@@ -165,6 +237,7 @@ static const VMStateDescription icount_vmstate_warp_timer = {
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .needed = warp_timer_state_needed,
++    .post_load = icount_warp_timer_post_load,
+     .fields = (VMStateField[]) {
+         VMSTATE_INT64(vm_clock_warp_start, TimersState),
+         VMSTATE_TIMER_PTR(icount_warp_timer, TimersState),
+@@ -204,6 +277,7 @@ static const VMStateDescription icount_vmstate_timers = {
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .needed = icount_state_needed,
++    .post_load = icount_timers_post_load,
+     .fields = (VMStateField[]) {
+         VMSTATE_INT64(qemu_icount_bias, TimersState),
+         VMSTATE_INT64(qemu_icount, TimersState),
+@@ -221,6 +295,8 @@ static const VMStateDescription vmstate_timers = {
+     .name = "timer",
+     .version_id = 2,
+     .minimum_version_id = 1,
++    .pre_load = timers_pre_load,
++    .post_load = timers_post_load,
+     .fields = (VMStateField[]) {
+         VMSTATE_INT64(cpu_ticks_offset, TimersState),
+         VMSTATE_UNUSED(8),
+diff --git a/softmmu/icount.c b/softmmu/icount.c
+index 4504433e1..22e0f6eb8 100644
+--- a/softmmu/icount.c
++++ b/softmmu/icount.c
+@@ -455,6 +455,7 @@ void icount_configure(QemuOpts *opts, Error **errp)
+     }
+ 
+     icount_align_option = align;
++    timers_state.vm_clock_warp_start = -1;
+ 
+     if (time_shift >= 0) {
+         timers_state.icount_time_shift = time_shift;
+@@ -477,7 +478,6 @@ void icount_configure(QemuOpts *opts, Error **errp)
+      * Realtime triggers occur even when idle, so use them less frequently
+      * than VM triggers.
+      */
+-    timers_state.vm_clock_warp_start = -1;
+     timers_state.icount_rt_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL_RT,
+                                    icount_adjust_rt, NULL);
+     timer_mod(timers_state.icount_rt_timer,

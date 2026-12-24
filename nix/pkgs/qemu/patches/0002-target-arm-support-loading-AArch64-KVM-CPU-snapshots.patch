@@ -1,0 +1,434 @@
+From eacf541ad417acabc4f2df92a28bbe9ab3148578 Mon Sep 17 00:00:00 2001
+From: Panthera <panthera@local>
+Date: Wed, 23 Dec 2026 11:26:47 -0600
+Subject: [PATCH 2/3] target/arm: support loading AArch64 KVM CPU snapshots
+ into TCG
+
+When restoring a snapshot saved under AArch64 KVM into TCG, several
+ARMCPU vmstate incompatibilities occur:
+
+1. KVM serializes extra firmware/demux pseudo-registers (KVM_REG_ARM_FW,
+   KVM_REG_ARM_DEMUX) and host-only/NO_RAW system registers that are not
+   in TCG's cpreg list, causing cpu_post_load() to reject the snapshot.
+2. Linux's KVM ARM64 UAPI historically swapped KVM_REG_ARM_TIMER_CVAL
+   (3,3,14,0,2 = arch CNTVCT_EL0) and KVM_REG_ARM_TIMER_CNT
+   (3,3,14,3,2 = arch CNTV_CVAL_EL0). Naive matching would drop
+   CNTV_CVAL_EL0 and overwrite it with KVM's CNTVCT_EL0 counter value.
+3. KVM uses the host CNTFRQ_EL0 (e.g., 25 MHz) rather than TCG's
+   62.5 MHz default, leaves TCG's QEMUTimer gt_timer[] unarmed, and
+   tracks CNTVCT_EL0 via KVM's virtual counter offset rather than
+   QEMU's CNTVOFF_EL2.
+4. Partially read-only / impdef cpregs may read back slightly different
+   values under TCG than on host silicon, and powered-off secondary CPUs
+   track PSCI_OFF in power_state rather than cs->halted.
+
+Detect incoming AArch64 KVM snapshots in cpu_post_load() when running
+under TCG, skip KVM-only cpregs, unswap KVM_REG_ARM_TIMER_CVAL/CNT,
+align TCG's cntfrq and CNTVOFF_EL2 (synchronized across SMP vCPUs),
+re-arm TCG generic timers, sync cs->halted from power_state, and warn
+rather than fail on cpreg readback differences. Strict checking is
+preserved unchanged for normal TCG->TCG and KVM->KVM migrations.
+---
+ target/arm/helper.c     |  82 ++++++++++++++++++++-
+ target/arm/internals.h  |   7 ++
+ target/arm/kvm-consts.h |  25 +++++++
+ target/arm/machine.c    | 157 ++++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 260 insertions(+), 11 deletions(-)
+
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index f50cfdae9..5981573d9 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -161,7 +161,7 @@ bool write_cpustate_to_list(ARMCPU *cpu, bool kvm_sync)
+     return ok;
+ }
+ 
+-bool write_list_to_cpustate(ARMCPU *cpu)
++bool write_list_to_cpustate_compat(ARMCPU *cpu, bool tolerate_mismatch)
+ {
+     int i;
+     bool ok = true;
+@@ -173,7 +173,9 @@ bool write_list_to_cpustate(ARMCPU *cpu)
+ 
+         ri = get_arm_cp_reginfo(cpu->cp_regs, regidx);
+         if (!ri) {
+-            ok = false;
++            if (!tolerate_mismatch) {
++                ok = false;
++            }
+             continue;
+         }
+         if (ri->type & ARM_CP_NO_RAW) {
+@@ -187,7 +189,8 @@ bool write_list_to_cpustate(ARMCPU *cpu)
+         write_raw_cp_reg(&cpu->env, ri, v);
+         uint64_t read_v = read_raw_cp_reg(&cpu->env, ri);
+         if (read_v != v) {
+-            if (ri->type & ARM_CP_CONST ||
++            if (tolerate_mismatch ||
++                (ri->type & ARM_CP_CONST) ||
+                 regidx == 0x200f0802 /*AArch32 CPACR*/ ||
+                 regidx == 0x1013c082 /*AArch64 CPACR*/) {
+                 printf("Warning: %s was 0x%" PRIx64 " in checkpoint, but is being loaded as 0x%" PRIx64 "\n", ri->name, v, read_v);
+@@ -200,6 +203,11 @@ bool write_list_to_cpustate(ARMCPU *cpu)
+     return ok;
+ }
+ 
++bool write_list_to_cpustate(ARMCPU *cpu)
++{
++    return write_list_to_cpustate_compat(cpu, false);
++}
++
+ static void add_cpreg_to_list(gpointer key, gpointer opaque)
+ {
+     ARMCPU *cpu = opaque;
+@@ -2668,6 +2676,74 @@ static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
+     timer_del(cpu->gt_timer[timeridx]);
+ }
+ 
++void arm_gt_post_load_kvm_handoff(ARMCPU *cpu,
++                                  bool has_vtime, uint64_t kvm_vtime,
++                                  bool has_vcval, uint64_t kvm_vcval)
++{
++    CPUARMState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++    int t;
++
++    /*
++     * Align TCG's generic timer frequency with the CNTFRQ_EL0 captured from
++     * KVM (e.g., 25 MHz on Ampere Altra vs TCG's 62.5 MHz default) so the
++     * guest's calibrated clocksource and timer deadlines stay consistent.
++     */
++    if (env->cp15.c14_cntfrq != 0 &&
++        env->cp15.c14_cntfrq != cpu->gt_cntfrq_hz) {
++        uint64_t old_hz = cpu->gt_cntfrq_hz;
++        unsigned int scale;
++
++        cpu->gt_cntfrq_hz = env->cp15.c14_cntfrq;
++        scale = gt_cntfrq_period_ns(cpu);
++        for (t = 0; t < NUM_GTIMERS; t++) {
++            if (cpu->gt_timer[t]) {
++                timer_del(cpu->gt_timer[t]);
++                cpu->gt_timer[t]->scale = scale;
++            }
++        }
++        if (cs->cpu_index == 0) {
++            warn_report("KVM->TCG handoff: adjusted TCG cntfrq from "
++                        "%" PRIu64 " Hz to %" PRIu64 " Hz (period %u ns)",
++                        old_hz, cpu->gt_cntfrq_hz, scale);
++        }
++    }
++
++    if (has_vcval) {
++        env->cp15.c14_timer[GTIMER_VIRT].cval = kvm_vcval;
++    }
++
++    if (has_vtime) {
++        uint64_t tcg_cnt = gt_get_countervalue(env);
++        uint64_t target_offset = tcg_cnt - kvm_vtime;
++
++        /*
++         * Keep CNTVCT_EL0 synchronized across SMP vCPUs. Under KVM all vCPUs
++         * share a VM-wide virtual counter offset, so small skew from sequential
++         * KVM_GET_ONE_REG reads during VM stop should not introduce permanent
++         * inter-vCPU counter drift in TCG.
++         */
++        if (cs->cpu_index > 0 && first_cpu) {
++            uint64_t cpu0_off = ARM_CPU(first_cpu)->env.cp15.cntvoff_el2;
++            uint64_t cpu0_vtime = tcg_cnt - cpu0_off;
++            int64_t skew = (int64_t)(kvm_vtime - cpu0_vtime);
++
++            if (skew > -(int64_t)cpu->gt_cntfrq_hz &&
++                skew < (int64_t)cpu->gt_cntfrq_hz) {
++                target_offset = cpu0_off;
++            }
++        }
++        env->cp15.cntvoff_el2 = target_offset;
++    }
++
++    /*
++     * KVM does not arm QEMU's gt_timer QEMUTimers, so re-evaluate timer
++     * state and arm TCG timers / PPI outputs from restored CTL/CVAL/CNTVOFF.
++     */
++    gt_recalc_timer(cpu, GTIMER_VIRT);
++    gt_recalc_timer(cpu, GTIMER_PHYS);
++}
++
+ static uint64_t gt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
+ {
+     return gt_get_countervalue(env);
+diff --git a/target/arm/internals.h b/target/arm/internals.h
+index c2c70d591..374b7b06a 100644
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1439,4 +1439,11 @@ static inline bool arm_fgt_active(CPUARMState *env, int el)
+ }
+ 
+ void assert_hflags_rebuild_correctly(CPUARMState *env);
++
++bool write_list_to_cpustate_compat(ARMCPU *cpu, bool tolerate_mismatch);
++#ifndef CONFIG_USER_ONLY
++void arm_gt_post_load_kvm_handoff(ARMCPU *cpu,
++                                  bool has_vtime, uint64_t kvm_vtime,
++                                  bool has_vcval, uint64_t kvm_vcval);
++#endif
+ #endif
+diff --git a/target/arm/kvm-consts.h b/target/arm/kvm-consts.h
+index 09967ec5e..deba33822 100644
+--- a/target/arm/kvm-consts.h
++++ b/target/arm/kvm-consts.h
+@@ -166,10 +166,35 @@ MISMATCH_CHECK(QEMU_KVM_ARM_TARGET_CORTEX_A53, KVM_ARM_TARGET_CORTEX_A53);
+ /* No kernel define but it's useful to QEMU */
+ #define CP_REG_ARM64_SYSREG_CP (CP_REG_ARM64_SYSREG >> CP_REG_ARM_COPROC_SHIFT)
+ 
++#define CP_REG_ARM_DEMUX               (0x0011 << CP_REG_ARM_COPROC_SHIFT)
++#define CP_REG_ARM_FW                  (0x0014 << CP_REG_ARM_COPROC_SHIFT)
++
++#define CP_REG_ARM64_SYSREG_ID(op0, op1, crn, crm, op2)         \
++    (CP_REG_ARM64 | CP_REG_SIZE_U64 | CP_REG_ARM64_SYSREG |     \
++     ((op0) << CP_REG_ARM64_SYSREG_OP0_SHIFT) |                 \
++     ((op1) << CP_REG_ARM64_SYSREG_OP1_SHIFT) |                 \
++     ((crn) << CP_REG_ARM64_SYSREG_CRN_SHIFT) |                 \
++     ((crm) << CP_REG_ARM64_SYSREG_CRM_SHIFT) |                 \
++     ((op2) << CP_REG_ARM64_SYSREG_OP2_SHIFT))
++
++/*
++ * Linux KVM ARM64 UAPI swapped the encodings of KVM_REG_ARM_TIMER_CVAL
++ * (3,3,14,0,2 = arch CNTVCT_EL0) and KVM_REG_ARM_TIMER_CNT
++ * (3,3,14,3,2 = arch CNTV_CVAL_EL0).
++ */
++#define CP_REG_ARM64_TIMER_CVAL        CP_REG_ARM64_SYSREG_ID(3, 3, 14, 0, 2)
++#define CP_REG_ARM64_TIMER_CNT         CP_REG_ARM64_SYSREG_ID(3, 3, 14, 3, 2)
++
+ MISMATCH_CHECK(CP_REG_ARM64, KVM_REG_ARM64);
+ MISMATCH_CHECK(CP_REG_ARM_COPROC_MASK, KVM_REG_ARM_COPROC_MASK);
+ MISMATCH_CHECK(CP_REG_ARM_COPROC_SHIFT, KVM_REG_ARM_COPROC_SHIFT);
+ MISMATCH_CHECK(CP_REG_ARM64_SYSREG, KVM_REG_ARM64_SYSREG);
++MISMATCH_CHECK(CP_REG_ARM_DEMUX, KVM_REG_ARM_DEMUX);
++#ifdef KVM_REG_ARM_FW
++MISMATCH_CHECK(CP_REG_ARM_FW, KVM_REG_ARM_FW);
++MISMATCH_CHECK(CP_REG_ARM64_TIMER_CVAL, KVM_REG_ARM_TIMER_CVAL);
++MISMATCH_CHECK(CP_REG_ARM64_TIMER_CNT, KVM_REG_ARM_TIMER_CNT);
++#endif
+ MISMATCH_CHECK(CP_REG_ARM64_SYSREG_OP0_MASK, KVM_REG_ARM64_SYSREG_OP0_MASK);
+ MISMATCH_CHECK(CP_REG_ARM64_SYSREG_OP0_SHIFT, KVM_REG_ARM64_SYSREG_OP0_SHIFT);
+ MISMATCH_CHECK(CP_REG_ARM64_SYSREG_OP1_MASK, KVM_REG_ARM64_SYSREG_OP1_MASK);
+diff --git a/target/arm/machine.c b/target/arm/machine.c
+index fc4a4a406..2a0785ebd 100644
+--- a/target/arm/machine.c
++++ b/target/arm/machine.c
+@@ -712,6 +712,42 @@ static const VMStateInfo vmstate_powered_off = {
+     .put = put_power,
+ };
+ 
++static int get_cpreg_array_len(QEMUFile *f, void *opaque, size_t size,
++                               const VMStateField *field)
++{
++    ARMCPU *cpu = opaque;
++    int32_t v = qemu_get_sbe32(f);
++    int32_t alloc_len;
++
++    if (v < 0 || v > 4096) {
++        error_report("Invalid cpreg_vmstate_array_len %" PRId32, v);
++        return -EINVAL;
++    }
++
++    alloc_len = MAX(v, cpu->cpreg_array_len);
++    cpu->cpreg_vmstate_indexes = g_renew(uint64_t, cpu->cpreg_vmstate_indexes,
++                                         alloc_len);
++    cpu->cpreg_vmstate_values = g_renew(uint64_t, cpu->cpreg_vmstate_values,
++                                        alloc_len);
++    cpu->cpreg_vmstate_array_len = v;
++    return 0;
++}
++
++static int put_cpreg_array_len(QEMUFile *f, void *opaque, size_t size,
++                               const VMStateField *field, JSONWriter *vmdesc)
++{
++    ARMCPU *cpu = opaque;
++
++    qemu_put_sbe32(f, cpu->cpreg_vmstate_array_len);
++    return 0;
++}
++
++static const VMStateInfo vmstate_cpreg_array_len = {
++    .name = "int32_le",
++    .get = get_cpreg_array_len,
++    .put = put_cpreg_array_len,
++};
++
+ static int cpu_pre_save(void *opaque)
+ {
+     ARMCPU *cpu = opaque;
+@@ -782,6 +818,16 @@ static int cpu_post_load(void *opaque, int version_id)
+     ARMCPU *cpu = opaque;
+     CPUARMState *env = &cpu->env;
+     int i, v;
++#ifdef TARGET_AARCH64
++    bool incoming_is_kvm = false;
++    bool has_kvm_vtime = false;
++    bool has_kvm_vcval = false;
++    uint64_t kvm_vtime = 0;
++    uint64_t kvm_vcval = 0;
++    int skipped_kvm_cpregs = 0;
++#else
++    const bool incoming_is_kvm = false;
++#endif
+ 
+     /*
+      * Handle migration compatibility from old QEMU which didn't
+@@ -800,29 +846,96 @@ static int cpu_post_load(void *opaque, int version_id)
+              CPU_INTERRUPT_VIRQ | CPU_INTERRUPT_VFIQ);
+     }
+ 
++#ifdef TARGET_AARCH64
++    /*
++     * Detect whether this incoming snapshot was saved under AArch64 KVM
++     * when restoring into TCG. KVM exposes firmware/demux pseudo-registers
++     * and KVM_REG_ARM_TIMER_CVAL (which uses the arch CNTVCT_EL0 encoding
++     * that TCG marks ARM_CP_NO_RAW and never serializes).
++     */
++    if (!kvm_enabled()) {
++        for (v = 0; v < cpu->cpreg_vmstate_array_len; v++) {
++            uint64_t regidx = cpu->cpreg_vmstate_indexes[v];
++
++            if ((regidx & CP_REG_ARCH_MASK) == CP_REG_ARM64) {
++                uint64_t coproc = regidx & CP_REG_ARM_COPROC_MASK;
++
++                if (coproc == CP_REG_ARM_FW ||
++                    coproc == CP_REG_ARM_DEMUX ||
++                    regidx == CP_REG_ARM64_TIMER_CVAL) {
++                    incoming_is_kvm = true;
++                }
++                if (regidx == CP_REG_ARM64_TIMER_CNT) {
++                    has_kvm_vtime = true;
++                    kvm_vtime = cpu->cpreg_vmstate_values[v];
++                } else if (regidx == CP_REG_ARM64_TIMER_CVAL) {
++                    has_kvm_vcval = true;
++                    kvm_vcval = cpu->cpreg_vmstate_values[v];
++                }
++            }
++        }
++    }
++#endif
++
+     /* Update the values list from the incoming migration data.
+      * Anything in the incoming data which we don't know about is
+-     * a migration failure; anything we know about but the incoming
+-     * data doesn't specify retains its current (reset) value.
++     * a migration failure (unless performing a KVM->TCG handoff, where
++     * KVM-only pseudo/host registers are skipped); anything we know about
++     * but the incoming data doesn't specify retains its current (reset) value.
+      * The indexes list remains untouched -- we only inspect the
+      * incoming migration index list so we can match the values array
+      * entries with the right slots in our own values array.
+      */
+ 
+-    for (i = 0, v = 0; i < cpu->cpreg_array_len
+-             && v < cpu->cpreg_vmstate_array_len; i++) {
++    i = 0;
++    v = 0;
++    while (i < cpu->cpreg_array_len && v < cpu->cpreg_vmstate_array_len) {
+         if (cpu->cpreg_vmstate_indexes[v] > cpu->cpreg_indexes[i]) {
+             /* register in our list but not incoming : skip it */
++            i++;
+             continue;
+         }
+         if (cpu->cpreg_vmstate_indexes[v] < cpu->cpreg_indexes[i]) {
++            if (incoming_is_kvm) {
++                /* KVM-only or unimplemented host register: skip for TCG */
++#ifdef TARGET_AARCH64
++                skipped_kvm_cpregs++;
++#endif
++                v++;
++                continue;
++            }
+             /* register in their list but not ours: fail migration */
+             return -1;
+         }
++#ifdef TARGET_AARCH64
++        /*
++         * In KVM UAPI, KVM_REG_ARM_TIMER_CNT shares the architectural encoding
++         * of CNTV_CVAL_EL0, while holding CNTVCT_EL0. Do not overwrite TCG's
++         * CNTV_CVAL_EL0 with KVM's counter value; arm_gt_post_load_kvm_handoff
++         * restores CNTV_CVAL_EL0 from KVM_REG_ARM_TIMER_CVAL and aligns
++         * CNTVOFF_EL2 from KVM_REG_ARM_TIMER_CNT.
++         */
++        if (incoming_is_kvm &&
++            cpu->cpreg_vmstate_indexes[v] == CP_REG_ARM64_TIMER_CNT) {
++            i++;
++            v++;
++            continue;
++        }
++#endif
+         /* matching register, copy the value over */
+         cpu->cpreg_values[i] = cpu->cpreg_vmstate_values[v];
++        i++;
+         v++;
+     }
++    if (v < cpu->cpreg_vmstate_array_len) {
++        if (incoming_is_kvm) {
++#ifdef TARGET_AARCH64
++            skipped_kvm_cpregs += cpu->cpreg_vmstate_array_len - v;
++#endif
++        } else {
++            return -1;
++        }
++    }
+ 
+     if (kvm_enabled()) {
+         if (!write_list_to_kvmstate(cpu, KVM_PUT_FULL_STATE)) {
+@@ -835,11 +948,31 @@ static int cpu_post_load(void *opaque, int version_id)
+         write_list_to_cpustate(cpu);
+         kvm_arm_cpu_post_load(cpu);
+     } else {
+-        if (!write_list_to_cpustate(cpu)) {
++        if (!write_list_to_cpustate_compat(cpu, incoming_is_kvm)) {
+             return -1;
+         }
+     }
+ 
++#ifdef TARGET_AARCH64
++    if (tcg_enabled() && incoming_is_kvm) {
++        CPUState *cs = CPU(cpu);
++
++        if (cs->cpu_index == 0) {
++            warn_report("KVM->TCG handoff: loaded KVM CPU snapshot into TCG "
++                        "(skipped %d KVM-only cpregs, vtime=%" PRIu64 ", "
++                        "vcval=%" PRIu64 ")",
++                        skipped_kvm_cpregs, kvm_vtime, kvm_vcval);
++        }
++        /*
++         * Under KVM, secondary powered-off CPUs track state via power_state
++         * (KVM_MP_STATE_STOPPED) rather than cs->halted. Sync halted for TCG.
++         */
++        cs->halted = (cpu->power_state == PSCI_OFF) ? 1 : 0;
++        arm_gt_post_load_kvm_handoff(cpu, has_kvm_vtime, kvm_vtime,
++                                     has_kvm_vcval, kvm_vcval);
++    }
++#endif
++
+     /*
+      * Misaligned thumb pc is architecturally impossible. Fail the
+      * incoming migration. For TCG it would trigger the assert in
+@@ -907,10 +1040,18 @@ const VMStateDescription vmstate_arm_cpu = {
+         VMSTATE_UINT32_ARRAY(env.fiq_regs, ARMCPU, 5),
+         VMSTATE_UINT64_ARRAY(env.elr_el, ARMCPU, 4),
+         VMSTATE_UINT64_ARRAY(env.sp_el, ARMCPU, 4),
+-        /* The length-check must come before the arrays to avoid
+-         * incoming data possibly overflowing the array.
++        /* The length-check/resize must come before the arrays to avoid
++         * incoming data possibly overflowing the array, while allowing
++         * KVM->TCG snapshots that carry extra KVM-only cpregs.
+          */
+-        VMSTATE_INT32_POSITIVE_LE(cpreg_vmstate_array_len, ARMCPU),
++        {
++            .name = "cpreg_vmstate_array_len",
++            .version_id = 0,
++            .size = sizeof(int32_t),
++            .info = &vmstate_cpreg_array_len,
++            .flags = VMS_SINGLE,
++            .offset = 0,
++        },
+         VMSTATE_VARRAY_INT32(cpreg_vmstate_indexes, ARMCPU,
+                              cpreg_vmstate_array_len,
+                              0, vmstate_info_uint64, uint64_t),

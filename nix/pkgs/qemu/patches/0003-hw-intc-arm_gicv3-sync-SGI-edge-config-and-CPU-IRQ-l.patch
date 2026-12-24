@@ -1,0 +1,97 @@
+From 2bf053e6aecf3c3116d4f103e685e4fb7ba695c0 Mon Sep 17 00:00:00 2001
+From: Panthera <panthera@local>
+Date: Wed, 23 Dec 2026 11:27:03 -0600
+Subject: [PATCH 3/3] hw/intc/arm_gicv3: sync SGI edge config and CPU IRQ lines
+ on restore
+
+When restoring a GICv3 snapshot saved under KVM into TCG:
+1. kvm_arm_gicv3_get() only populates the upper 16 bits (PPIs) of
+   GICv3CPUState.edge_trigger, leaving bits 0..15 (SGIs, which are
+   architecturally always edge-triggered) cleared. Restore 0xffff in
+   arm_gicv3_post_load().
+2. KVM migrates ARMCPU env->irq_line_state as 0, and arm_gicv3_post_load()
+   intentionally calls gicv3_full_update_noirqset() without asserting
+   outbound CPU IRQ/FIQ lines because arm_gicv3 (MIG_PRI_GICV3) loads
+   before ARMCPU. Schedule a one-shot gicv3_full_update() on the next
+   vm_start() transition so any pending GICv3 interrupts immediately
+   assert CPU IRQ/FIQ lines once all CPUs have completed post_load.
+---
+ hw/intc/arm_gicv3.c                | 31 ++++++++++++++++++++++++++++--
+ include/hw/intc/arm_gicv3_common.h |  1 +
+ 2 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/hw/intc/arm_gicv3.c b/hw/intc/arm_gicv3.c
+index 0b8f79a12..1acd3ced8 100644
+--- a/hw/intc/arm_gicv3.c
++++ b/hw/intc/arm_gicv3.c
+@@ -18,6 +18,7 @@
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
++#include "sysemu/runstate.h"
+ #include "hw/intc/arm_gicv3.h"
+ #include "gicv3_internal.h"
+ 
+@@ -353,15 +354,39 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
+ static void arm_gicv3_post_load(GICv3State *s)
+ {
+     int i;
+-    /* Recalculate our cached idea of the current highest priority
+-     * pending interrupt, but don't set IRQ or FIQ lines.
++    /*
++     * SGIs (0..15) are architecturally always edge-triggered. KVM's
++     * kvm_arm_gicv3_get() only populates the upper 16 bits (PPIs) of
++     * edge_trigger, leaving bits 0..15 cleared; restore them for TCG.
+      */
+     for (i = 0; i < s->num_cpu; i++) {
++        s->cpu[i].edge_trigger |= 0xffff;
+         gicv3_redist_update_lpi_only(&s->cpu[i]);
+     }
++    /* Recalculate our cached idea of the current highest priority
++     * pending interrupt, but don't set IRQ or FIQ lines yet because
++     * ARMCPU vmstate has not been loaded yet (MIG_PRI_GICV3 > default).
++     */
+     gicv3_full_update_noirqset(s);
+     /* Repopulate the cache of GICv3CPUState pointers for target CPUs */
+     gicv3_cache_all_target_cpustates(s);
++    /*
++     * Defer driving outbound CPU IRQ/FIQ lines until vm_start(), after
++     * all CPUs have finished post_load. This is essential for KVM->TCG
++     * handoff where KVM migrates env->irq_line_state as 0.
++     */
++    s->post_load_sync_irqs = true;
++}
++
++static void arm_gicv3_vm_state_change(void *opaque, bool running,
++                                      RunState state)
++{
++    GICv3State *s = opaque;
++
++    if (running && s->post_load_sync_irqs) {
++        s->post_load_sync_irqs = false;
++        gicv3_full_update(s);
++    }
+ }
+ 
+ static const MemoryRegionOps gic_ops[] = {
+@@ -401,6 +426,8 @@ static void arm_gic_realize(DeviceState *dev, Error **errp)
+     gicv3_init_irqs_and_mmio(s, gicv3_set_irq, gic_ops);
+ 
+     gicv3_init_cpuif(s);
++
++    qemu_add_vm_change_state_handler(arm_gicv3_vm_state_change, s);
+ }
+ 
+ static void arm_gicv3_class_init(ObjectClass *klass, void *data)
+diff --git a/include/hw/intc/arm_gicv3_common.h b/include/hw/intc/arm_gicv3_common.h
+index ab5182a28..48a52f439 100644
+--- a/include/hw/intc/arm_gicv3_common.h
++++ b/include/hw/intc/arm_gicv3_common.h
+@@ -251,6 +251,7 @@ struct GICv3State {
+     bool force_8bit_prio;
+     bool irq_reset_nonsecure;
+     bool gicd_no_migration_shift_bug;
++    bool post_load_sync_irqs;
+ 
+     int dev_fd; /* kvm device fd if backed by kvm vgic support */
+     Error *migration_blocker;
